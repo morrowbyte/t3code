@@ -103,6 +103,7 @@ function makeFakeBrowserWindow() {
     }),
     once: vi.fn<(eventName: string, listener: (...args: readonly unknown[]) => void) => void>(),
     openDevTools: vi.fn(),
+    ipc: { handle: vi.fn() },
     reload: vi.fn(),
     reloadIgnoringCache: vi.fn(),
     replaceMisspelling: vi.fn(),

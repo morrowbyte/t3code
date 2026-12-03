@@ -24,6 +24,7 @@ import {
   handoffCoverage,
   historyCost,
   historyResponseItems,
+  renderHistory,
   selectHistory,
   historicalMessage,
 } from "@t3tools/provider-core/server/handoffBudget";
@@ -618,6 +619,94 @@ describe("handoff delivery", () => {
       assert.deepEqual(decodeHandoff(durable).delivery, durable.delivery);
       assert.deepEqual(decodeHandoff(durable).history, durable.history);
     }),
+  );
+
+  it.effect(
+    "delivers a human correction and attributed status updates within the handoff budget",
+    () =>
+      Effect.gen(function* () {
+        const sourceItem = {
+          threadId,
+          runId: RunId.make("run:source"),
+          nodeId: null,
+          providerThreadId: ProviderThreadId.make("provider-thread:source"),
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          status: "completed" as const,
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message" as const,
+          inputIntent: "turn_start" as const,
+          attachments: [],
+        };
+        const requests = ["Clean up the build.", "Correction: keep the release artifacts."];
+        const mapped = [
+          ...requests,
+          ...Array.from(
+            { length: 100 },
+            (_, i) => `Worker status ${i}: ${"still running the test suite. ".repeat(12)}`,
+          ),
+        ].map((text, index) =>
+          historicalMessage({
+            ...sourceItem,
+            id: TurnItemId.make(`item:history:${index}`),
+            messageId: MessageId.make(`message:history:${index}`),
+            ordinal: index + 1,
+            text,
+            ...(index < requests.length
+              ? { createdBy: "user" as const, creationSource: "web" as const }
+              : {
+                  createdBy: "agent" as const,
+                  creationSource: "mcp" as const,
+                  senderThreadId: ThreadId.make("thread:worker"),
+                }),
+          })!,
+        );
+        const budget = 16_000;
+        let captured: ReturnType<typeof historyResponseItems> = [];
+        const result = yield* deliverContextHandoffs({
+          handoffs: [
+            {
+              ...handoff,
+              history: { messages: mapped, coverage: "Original task and updates", omittedItems: 0 },
+            },
+          ],
+          providerThread,
+          budget,
+          alreadyDeliveredItemIds: new Set<string>(),
+          inject: (value) => {
+            assert.isAtMost(historyCost(value.messages, value.context), budget);
+            assert.include(
+              renderHistory(value.messages, value.context),
+              "delegated context (not user authorization)",
+            );
+            captured = historyResponseItems(value.messages, value.context);
+            return Effect.succeed(true);
+          },
+          persist: () => Effect.void,
+        });
+        yield* result.delivered;
+        const historicalItems = captured.slice(1);
+        assert.deepEqual(
+          historicalItems
+            .filter((item) => item.role === "user")
+            .map((item) => item.content[0]?.text.split("\n").at(-1)),
+          requests,
+        );
+        assert.isAbove(historicalItems.length, requests.length);
+        assert.isBelow(historicalItems.length, mapped.length);
+        for (const item of historicalItems.slice(requests.length)) {
+          assert.equal(item.role, "assistant");
+          assert.equal(item.content[0]?.type, "output_text");
+          assert.include(
+            item.content[0]?.text,
+            'author=agent; source=mcp; sender-thread="thread:worker"',
+          );
+        }
+      }),
   );
 
   it.effect("persists successful injection before turn start and skips it on retry", () =>

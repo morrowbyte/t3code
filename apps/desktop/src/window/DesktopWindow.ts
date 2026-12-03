@@ -15,6 +15,7 @@ import * as Electron from "electron";
 import {
   type DesktopSnapShotEvent,
   DEFAULT_CLIENT_SETTINGS,
+  DesktopPreviewTabIdSchema,
   DesktopResultConversationLocator,
 } from "@t3tools/contracts";
 
@@ -30,6 +31,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
   MENU_ACTION_CHANNEL,
+  PREVIEW_PROTON_PASS_CHANNEL,
   QUIT_SHORTCUT_CHANNEL,
   SNAP_SHOT_EVENT_CHANNEL,
   TRACKPAD_SCROLL_BEGIN_CHANNEL,
@@ -50,7 +52,12 @@ import { makeQuitShortcutHandler } from "./QuitHold.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { makeProtonPassProvider } from "../preview/ProtonPassCli.ts";
 import { makeAutofill, makeBindingStore } from "../preview/ProtonPassAutofill.ts";
-import { makeAutofillMenu, makeNativeAutofillUi } from "../preview/ProtonPassAutofillMenu.ts";
+import {
+  makeNativeProtonPassPickerUi,
+  makeProtonPassPicker,
+  restoreAutofillWebviewFocus,
+  watchProtonPassTarget,
+} from "../preview/ProtonPassPicker.ts";
 
 const TITLEBAR_HEIGHT = 40;
 
@@ -694,7 +701,81 @@ export const make = Effect.gen(function* () {
     });
 
     const contextMenuContents = new WeakSet<Electron.WebContents>();
-    let protonAutofill: ReturnType<typeof makeAutofill> | undefined;
+    let openProtonPicker: ReturnType<typeof makeProtonPassPicker> | undefined;
+    let protonPickerBusy = false;
+    const showProtonPicker = async (contents: Electron.WebContents) => {
+      if (protonPickerBusy) return true;
+      if (window.isDestroyed() || contents.isDestroyed() || !window.isFocused()) return false;
+      protonPickerBusy = true;
+      const lifetime = watchProtonPassTarget(contents);
+      try {
+        const frame = contents.mainFrame;
+        const restoreFocus = async () => {
+          if (!(await runPromise(previewManager.restoreSurfaceFocus(contents)))) {
+            await restoreAutofillWebviewFocus(window, contents);
+          }
+        };
+        await restoreFocus();
+        const target = await runPromise(previewManager.getAutofillTarget(contents, frame));
+        if (!target || lifetime.signal.aborted) return false;
+        if (!openProtonPicker) {
+          const provider = makeProtonPassProvider();
+          openProtonPicker = makeProtonPassPicker(
+            provider,
+            makeAutofill(
+              provider,
+              makeBindingStore(
+                environment.path.join(
+                  Electron.app.getPath("userData"),
+                  "proton-pass-autofill.json",
+                ),
+              ),
+            ),
+          );
+        }
+        await openProtonPicker(
+          {
+            ...target,
+            async enterPrivate() {
+              await runPromise(previewManager.restoreSurfaceFocus(contents, "begin-private-entry"));
+              try {
+                await target.enterPrivate();
+              } finally {
+                await runPromise(
+                  previewManager.restoreSurfaceFocus(contents, "finish-private-entry"),
+                );
+              }
+            },
+          },
+          makeNativeProtonPassPickerUi(window, Electron, restoreFocus),
+          lifetime.signal,
+        );
+        return true;
+      } finally {
+        lifetime.dispose();
+        protonPickerBusy = false;
+      }
+    };
+    if (isMainWindow) {
+      const isTabId = Schema.is(DesktopPreviewTabIdSchema);
+      window.webContents.ipc.handle(PREVIEW_PROTON_PASS_CHANNEL, async (event, tabId: unknown) => {
+        if (
+          window.isDestroyed() ||
+          event.sender !== window.webContents ||
+          event.senderFrame !== window.webContents.mainFrame ||
+          !isTabId(tabId)
+        )
+          return false;
+        try {
+          const contents = await runPromise(
+            previewManager.getAutofillContents(tabId, event.sender.id),
+          );
+          return contents ? await showProtonPicker(contents) : false;
+        } catch {
+          return false;
+        }
+      });
+    }
     const installContextMenu = (
       ownerWindow: Electron.BrowserWindow,
       contents: Electron.WebContents,
@@ -778,50 +859,21 @@ export const make = Effect.gen(function* () {
                 ? yield* previewManager.getAutofillTarget(contents, params.frame ?? null)
                 : undefined;
             if (target && (params.isEditable || target.privateEntry)) {
-              protonAutofill ??= makeAutofill(
-                makeProtonPassProvider(),
-                makeBindingStore(
-                  environment.path.join(
-                    Electron.app.getPath("userData"),
-                    "proton-pass-autofill.json",
-                  ),
-                ),
-              );
-              const nativeUi = makeNativeAutofillUi(ownerWindow, contents, Electron);
-              const preparedTarget = {
-                ...target,
-                async enterPrivate() {
-                  await runPromise(
-                    previewManager.restoreSurfaceFocus(contents, "begin-private-entry"),
-                  );
-                  try {
-                    await target.enterPrivate();
-                  } finally {
-                    await runPromise(
-                      previewManager.restoreSurfaceFocus(contents, "finish-private-entry"),
-                    );
-                  }
+              menuTemplate.unshift(
+                {
+                  label: "Open Proton Pass…",
+                  click: () => {
+                    if (
+                      !contents.isDestroyed() &&
+                      params.frame === contents.mainFrame &&
+                      params.frame.origin === target.origin &&
+                      target.current()
+                    )
+                      void showProtonPicker(contents).catch(() => undefined);
+                  },
                 },
-              };
-              const items = yield* Effect.tryPromise({
-                try: () =>
-                  makeAutofillMenu(preparedTarget, protonAutofill!, {
-                    ...nativeUi,
-                    async restoreFocus() {
-                      if (!(await runPromise(previewManager.restoreSurfaceFocus(contents)))) {
-                        await nativeUi.restoreFocus();
-                      }
-                    },
-                  }),
-                catch: (cause) =>
-                  new PreviewManager.PreviewOperationError({
-                    operation: "buildAutofillMenu",
-                    cause,
-                  }),
-              }).pipe(
-                Effect.orElseSucceed(() => [{ label: "Proton Pass unavailable", enabled: false }]),
+                { type: "separator" },
               );
-              menuTemplate.unshift(...items, { type: "separator" });
             }
             yield* electronMenu.popupTemplate({
               window: ownerWindow,

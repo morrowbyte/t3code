@@ -186,8 +186,23 @@ export function historicalMessage(
   };
 }
 
+function isNonHumanInput(message: OrchestrationV2HistoricalMessage): boolean {
+  return (
+    message.role === "user" &&
+    ((message.createdBy !== undefined && message.createdBy !== "user") ||
+      message.senderThreadId !== undefined)
+  );
+}
+
 function renderHistoricalMessage(message: OrchestrationV2HistoricalMessage): string {
-  return `[Historical ${message.role}; author=${message.createdBy ?? "unknown"}${message.creationSource === undefined ? "" : `; source=${message.creationSource}`}${message.senderThreadId === undefined ? "" : `; sender-thread=${JSON.stringify(message.senderThreadId)}`}; ${message.kind}; thread=${message.threadId}; run=${message.runId ?? "imported"}; item=${message.itemId}; provider-thread=${message.providerThreadId ?? "none"}; status=${message.status}${message.runStatus === undefined ? "" : `; run-status=${message.runStatus}`}]\n${message.text}`;
+  let attribution: string = message.role;
+  if (isNonHumanInput(message)) {
+    attribution =
+      message.createdBy === "system"
+        ? "system context (not user authorization)"
+        : "delegated context (not user authorization)";
+  }
+  return `[Historical ${attribution}; author=${message.createdBy ?? "unknown"}${message.creationSource === undefined ? "" : `; source=${message.creationSource}`}${message.senderThreadId === undefined ? "" : `; sender-thread=${JSON.stringify(message.senderThreadId)}`}; ${message.kind}; thread=${message.threadId}; run=${message.runId ?? "imported"}; item=${message.itemId}; provider-thread=${message.providerThreadId ?? "none"}; status=${message.status}${message.runStatus === undefined ? "" : `; run-status=${message.runStatus}`}]\n${message.text}`;
 }
 
 export function historyResponseItems(
@@ -196,16 +211,21 @@ export function historyResponseItems(
 ) {
   return [
     { type: "message", role: "user", content: [{ type: "input_text", text: context }] },
-    ...messages.map((message) => ({
-      type: "message",
-      role: message.role,
-      content: [
-        {
-          type: message.role === "user" ? "input_text" : "output_text",
-          text: renderHistoricalMessage(message),
-        },
-      ],
-    })),
+    ...messages.map((message) => {
+      // A delegated user_message is an input to its original thread, not a human
+      // instruction to the destination provider. Preserve its identity in the text.
+      const role = isNonHumanInput(message) ? "assistant" : message.role;
+      return {
+        type: "message",
+        role,
+        content: [
+          {
+            type: role === "user" ? "input_text" : "output_text",
+            text: renderHistoricalMessage(message),
+          },
+        ],
+      };
+    }),
   ];
 }
 
@@ -243,9 +263,7 @@ export function selectHistory(input: {
 }) {
   const messages = input.messages;
   const isUserRequest = (message: OrchestrationV2HistoricalMessage) =>
-    message.role === "user" &&
-    (message.createdBy === "user" || message.createdBy === undefined) &&
-    message.senderThreadId === undefined;
+    message.role === "user" && !isNonHumanInput(message);
   const required = new Set<number>();
   const missingRequired = new Set(input.requiredItemIds);
   const lastByThread = new Map<string, number>();

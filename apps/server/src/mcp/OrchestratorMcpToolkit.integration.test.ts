@@ -454,11 +454,11 @@ const localChild = (childThreadId: ThreadId | null): ThreadId => {
 
 const parentThreadId = ThreadId.make("thread:mcp-orchestrator-parent");
 const projectId = ProjectId.make("project:mcp-orchestrator");
-const layerFixtureProject = (cwd: string) =>
+const layerFixtureProject = (cwd: string, projectIds: ReadonlyArray<ProjectId> = [projectId]) =>
   Layer.mock(ProjectService.ProjectService)({
     getById: (id) =>
       Effect.succeed(
-        id === projectId
+        projectIds.includes(id)
           ? Option.some({ id, workspaceRoot: cwd, defaultModelSelection: null } as never)
           : Option.none(),
       ),
@@ -1855,15 +1855,17 @@ describe("orchestrator MCP toolkit", () => {
         }),
       ),
   );
-  // quarantine: #156 nondeterministic follow-up cohorts and continuation offers
-  it.live.skip(
-    "delegates cross-provider tasks, polls and cancels children, and creates ordinary threads",
-    () =>
+  const delegationScenario = (scenario: "mcp" | "late" | "fanout") => {
+    const run = () =>
       Effect.scoped(
         Effect.gen(function* () {
           const cwd = yield* checkpointWorkspace("orchestrator-mcp-toolkit");
+          const foreignProjectId = ProjectId.make("project:mcp-foreign");
+          const projectLayer = layerFixtureProject(cwd, [projectId, foreignProjectId]);
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const steerReceivedGates = new Map<string, Deferred.Deferred<void>>();
+          const followupPrompt = "Confirm the delegated API boundary remains inspected.";
+          const followupGate = yield* Deferred.make<void>();
           const parentTerminalGates = new Map<ThreadId, Deferred.Deferred<void>>();
           const deliveryTerminalGates = new Map<ThreadId, Deferred.Deferred<void>>();
           const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
@@ -1891,11 +1893,13 @@ describe("orchestrator MCP toolkit", () => {
               capabilities: ClaudeProviderCapabilitiesV2,
               capturedTurns,
               shouldComplete: (turn) => providerPrompt(turn.message.text) !== cancellationPrompt,
-              terminalGate: (turn) =>
-                providerPrompt(turn.message.text).startsWith("Delegated task") ||
-                providerPrompt(turn.message.text).startsWith("Delegated tasks")
+              terminalGate: (turn) => {
+                const prompt = providerPrompt(turn.message.text);
+                if (prompt === followupPrompt) return followupGate;
+                return prompt.startsWith("Delegated task")
                   ? deliveryTerminalGates.get(turn.threadId)
-                  : parentTerminalGates.get(turn.threadId),
+                  : parentTerminalGates.get(turn.threadId);
+              },
               response: (turn) =>
                 providerPrompt(turn.message.text) === delegatedPrompt
                   ? delegatedResult
@@ -1986,7 +1990,7 @@ describe("orchestrator MCP toolkit", () => {
               },
             },
             layerRegistry,
-            { projectServiceLayer: layerFixtureProject(cwd) },
+            { projectServiceLayer: projectLayer },
           ).pipe(Layer.provide(layerContinuationProbe));
           const layerOrchestration = Layer.mergeAll(
             layerOrchestrator,
@@ -2069,7 +2073,7 @@ describe("orchestrator MCP toolkit", () => {
             Layer.provide(ServerSettings.layerTest()),
             Layer.provide(layerScheduledTaskStub),
             Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
-            Layer.provide(layerFixtureProject(cwd)),
+            Layer.provide(projectLayer),
             Layer.provideMerge(
               SecretRequests.layer.pipe(
                 Layer.provide(layerMemorySecretStore),
@@ -2089,7 +2093,20 @@ describe("orchestrator MCP toolkit", () => {
             ),
           );
 
-          yield* Effect.gen(function* () {
+          const taskFromDispatch = (
+            result: Effect.Success<ReturnType<Orchestrator.OrchestratorV2Shape["dispatch"]>>,
+          ) => {
+            const taskEvent = result.storedEvents.find(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.origin === "app_owned",
+            );
+            if (taskEvent?.event.type !== "subagent.updated") {
+              throw new Error("Delegated task projection missing.");
+            }
+            return taskEvent.event.payload;
+          };
+          const mcp = Effect.gen(function* () {
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const server = yield* McpServer.McpServer;
             yield* orchestrator.dispatch({
@@ -2122,9 +2139,8 @@ describe("orchestrator MCP toolkit", () => {
               orchestrator,
               parentThreadId,
               (projection) =>
-                projection.runs.some((run) =>
-                  ["starting", "running", "waiting"].includes(run.status),
-                ) && projection.providerTurns.some((turn) => turn.status === "running"),
+                projection.runs.some((run) => run.status === "running") &&
+                projection.providerTurns.some((turn) => turn.status === "running"),
             );
             const parentRun = parent.runs[0];
             expect(parentRun?.status).toBe("running");
@@ -3172,12 +3188,22 @@ describe("orchestrator MCP toolkit", () => {
 
             const childFollowupCall = yield* invoke("t3_thread_send", {
               threadId: delegated.childThreadId,
-              message: "Confirm the delegated API boundary remains inspected.",
+              message: followupPrompt,
               clientRequestId: "delegated-child-followup-1",
             });
             const childFollowup = yield* decodeThreadSendResult(
               childFollowupCall.structuredContent,
             ).pipe(Effect.orDie);
+            const completedFollowupTaskId = childFollowup.taskId;
+            if (completedFollowupTaskId === undefined) {
+              return yield* Effect.die(new Error("Completed follow-up task missing."));
+            }
+            yield* waitForProjection(orchestrator, delegated.childThreadId, (projection) =>
+              projection.runs.some(
+                (run) => run.id === childFollowup.runId && run.status === "running",
+              ),
+            );
+            yield* Deferred.succeed(followupGate, undefined);
             const childFollowupWaitCall = yield* invoke("t3_thread_wait", {
               threadId: delegated.childThreadId,
               runId: childFollowup.runId,
@@ -3207,6 +3233,24 @@ describe("orchestrator MCP toolkit", () => {
             });
             expect(delegatedStatusAfterFollowup.latestTerminalSummary).not.toBeNull();
 
+            // Reserve the first completion before starting the second attempt. A persisted
+            // child run result does not imply the parent reservation has already committed.
+            const firstFollowupParent = yield* waitForProjection(
+              orchestrator,
+              parentThreadId,
+              (projection) =>
+                projection.subagents.find((task) => task.id === completedFollowupTaskId)
+                  ?.completionDelivery?.state === "claimed",
+            );
+            const firstFollowupDelivery = firstFollowupParent.runs.find(
+              (run) => run.id === parentRun.id,
+            )?.delegatedCompletion?.delivery;
+            if (firstFollowupDelivery == null) {
+              return yield* Effect.die(new Error("Initial follow-up reservation missing."));
+            }
+            expect(firstFollowupDelivery.taskIds).toEqual([completedFollowupTaskId]);
+            yield* waitForContinuationOffers(parentThreadId, parentRun.id, [firstFollowupDelivery]);
+
             const activeChildFollowupCall = yield* invoke("t3_thread_send", {
               threadId: delegated.childThreadId,
               message: cancellationPrompt,
@@ -3215,6 +3259,10 @@ describe("orchestrator MCP toolkit", () => {
             const activeChildFollowup = yield* decodeThreadSendResult(
               activeChildFollowupCall.structuredContent,
             ).pipe(Effect.orDie);
+            const interruptedFollowupTaskId = activeChildFollowup.taskId;
+            if (interruptedFollowupTaskId === undefined) {
+              return yield* Effect.die(new Error("Active follow-up task missing."));
+            }
             yield* waitForProjection(orchestrator, delegated.childThreadId, (projection) =>
               projection.runs.some(
                 (run) => run.id === activeChildFollowup.runId && run.status === "running",
@@ -3349,19 +3397,30 @@ describe("orchestrator MCP toolkit", () => {
               ),
             ).toMatchObject({ status: "cancelled", startedAt: null });
 
-            expect(childFollowup.taskId).toBeDefined();
-            expect(activeChildFollowup.taskId).toBeDefined();
-            const followupParent = yield* orchestrator.getThreadProjection(parentThreadId);
+            // Stopping the original task interrupts the running follow-up, which is independently
+            // deliverable. The separately cancelled, never-started follow-up must not join it.
+            const followupParent = yield* waitForProjection(
+              orchestrator,
+              parentThreadId,
+              (projection) => {
+                const interruptedTask = projection.subagents.find(
+                  (task) => task.id === interruptedFollowupTaskId,
+                );
+                return (
+                  interruptedTask?.status === "interrupted" &&
+                  interruptedTask.completionDelivery?.state === "claimed"
+                );
+              },
+            );
             const followupDelivery = followupParent.runs.find((run) => run.id === parentRun.id)
               ?.delegatedCompletion?.delivery;
-            if (followupDelivery === undefined || followupDelivery === null) {
-              return yield* Effect.die(new Error("Follow-up completion delivery missing."));
-            }
-            expect(followupDelivery.taskIds).toEqual([childFollowup.taskId]);
-            yield* waitForContinuationOffers(parentThreadId, parentRun.id, [followupDelivery]);
-            yield* expectOffersToStay(parentThreadId, parentRun.id, [followupDelivery]);
-            yield* invoke("task_status", { taskId: childFollowup.taskId });
-            yield* invoke("task_status", { taskId: activeChildFollowup.taskId });
+            expect(followupDelivery).toEqual({
+              ...firstFollowupDelivery,
+              taskIds: [completedFollowupTaskId, interruptedFollowupTaskId],
+            });
+            yield* expectOffersToStay(parentThreadId, parentRun.id, [firstFollowupDelivery]);
+            yield* invoke("task_status", { taskId: completedFollowupTaskId });
+            yield* invoke("task_status", { taskId: interruptedFollowupTaskId });
             yield* SubscriptionRef.set(continuationOffers, []);
 
             // A send into a child run the server started has no task to join.
@@ -3587,10 +3646,13 @@ describe("orchestrator MCP toolkit", () => {
             const cancellable = yield* decodeDelegateTaskResult(
               cancellableCall.structuredContent,
             ).pipe(Effect.orDie);
-            expect(cancellable.status).toBe("running");
-            expect(cancellable.hasPendingChildRuns).toBe(false);
-            yield* waitForProjection(orchestrator, cancellable.childThreadId, (projection) =>
-              projection.providerTurns.some((turn) => turn.status === "running"),
+            yield* waitForProjection(
+              orchestrator,
+              cancellable.childThreadId,
+              (projection) =>
+                projection.runs.some(
+                  (run) => run.id === cancellable.childRunId && run.status === "running",
+                ) && projection.providerTurns.some((turn) => turn.status === "running"),
             );
             const statusWhileOriginalRunningCall = yield* invoke("task_status", {
               taskId: cancellable.taskId,
@@ -4046,24 +4108,27 @@ describe("orchestrator MCP toolkit", () => {
               createdBy: "agent",
               creationSource: "mcp",
             });
-            expect(promptedRead.items.map((item) => item.type)).toEqual(["user_message"]);
-            expect(promptedRead.items[0]).toMatchObject({
+            expect(promptedRead.items.map((item) => item.type)).toEqual(["assistant_message"]);
+            expect(promptedRead.items[0]?.text).toBe(`Claude completed: ${createdThreadPrompt}`);
+            const earlierPosition = promptedRead.earlierPosition;
+            if (earlierPosition === null) {
+              return yield* Effect.die(new Error("Missing cursor for the earlier user message."));
+            }
+            const promptedReadEarlierCall = yield* invoke("t3_thread_read", {
+              threadId: promptedThread.threadId,
+              beforePosition: earlierPosition,
+              limit: 1,
+            });
+            const promptedReadEarlier = yield* decodeThreadReadResult(
+              promptedReadEarlierCall.structuredContent,
+            ).pipe(Effect.orDie);
+            expect(promptedReadEarlier.items.map((item) => item.type)).toEqual(["user_message"]);
+            expect(promptedReadEarlier.items[0]).toMatchObject({
+              text: createdThreadPrompt,
               createdBy: "agent",
               creationSource: "mcp",
             });
-            expect(promptedRead.hasMore).toBe(true);
-            const promptedReadNextCall = yield* invoke("t3_thread_read", {
-              threadId: promptedThread.threadId,
-              afterPosition: promptedRead.nextPosition,
-              limit: 1,
-            });
-            const promptedReadNext = yield* decodeThreadReadResult(
-              promptedReadNextCall.structuredContent,
-            ).pipe(Effect.orDie);
-            expect(promptedReadNext.items.map((item) => item.type)).toEqual(["assistant_message"]);
-            expect(promptedReadNext.items[0]?.text).toBe(
-              `Claude completed: ${createdThreadPrompt}`,
-            );
+            expect(promptedReadEarlier.earlierPosition).toBeNull();
 
             const forkedThreadId = ThreadId.make("thread:mcp-orchestrator-inherited-read");
             yield* orchestrator.dispatch({
@@ -4104,7 +4169,7 @@ describe("orchestrator MCP toolkit", () => {
             const replyTo = {
               environmentId: invocation.environmentId,
               threadId: promptedThread.threadId,
-              messageId: promptedRead.items[0]!.messageId!,
+              messageId: promptedReadEarlier.items[0]!.messageId!,
             };
             const invalidReply = yield* invoke("t3_thread_send", {
               threadId: emptyThread.threadId,
@@ -4281,7 +4346,7 @@ describe("orchestrator MCP toolkit", () => {
               creationSource: "web",
               commandId: CommandId.make("command:mcp-foreign-project:create"),
               threadId: foreignThreadId,
-              projectId: ProjectId.make("project:mcp-foreign"),
+              projectId: foreignProjectId,
               title: "Foreign project thread",
               modelSelection: codexSelection,
               runtimeMode: "full-access",
@@ -4300,7 +4365,7 @@ describe("orchestrator MCP toolkit", () => {
               threadId: foreignThreadId,
             });
             expect(foreignReadCall.structuredContent).toMatchObject({
-              thread: { threadId: foreignThreadId, projectId: "project:mcp-foreign" },
+              thread: { threadId: foreignThreadId, projectId: foreignProjectId },
             });
             const foreignUpdateCall = yield* invoke("t3_thread_update", {
               threadId: foreignThreadId,
@@ -4312,7 +4377,7 @@ describe("orchestrator MCP toolkit", () => {
               title: "Renamed from another project",
             });
             const foreignListCall = yield* invoke("t3_thread_list", {
-              projectId: "project:mcp-foreign",
+              projectId: foreignProjectId,
             });
             const foreignListed = yield* decodeThreadListResult(
               foreignListCall.structuredContent,
@@ -4362,10 +4427,20 @@ describe("orchestrator MCP toolkit", () => {
             const upgradedDelegated = yield* decodeDelegateTaskResult(
               upgradedCall.structuredContent,
             ).pipe(Effect.orDie);
-            expect(upgradedDelegated.status).toBe("running");
-            yield* waitForProjection(orchestrator, upgradedDelegated.childThreadId, (projection) =>
-              projection.providerTurns.some((turn) => turn.status === "running"),
+            yield* waitForProjection(
+              orchestrator,
+              upgradedDelegated.childThreadId,
+              (projection) =>
+                projection.runs.some(
+                  (run) => run.id === upgradedDelegated.childRunId && run.status === "running",
+                ) && projection.providerTurns.some((turn) => turn.status === "running"),
             );
+            expect(
+              yield* decodeDelegateTaskResult(
+                (yield* invoke("task_status", { taskId: upgradedDelegated.taskId }))
+                  .structuredContent,
+              ).pipe(Effect.orDie),
+            ).toMatchObject({ status: "running" });
             expect(
               (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
                 (task) => task.id === upgradedDelegated.taskId,
@@ -4658,13 +4733,14 @@ describe("orchestrator MCP toolkit", () => {
               )?.completionWake,
             ).toBe("always");
             yield* expectOffersToStay(parentThreadId, parentRun.id, []);
-
+          });
+          const late = Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
             const lateParentThreadId = ThreadId.make("thread:mcp-late-completion-parent");
             const lateParentGate = yield* Deferred.make<void>();
             const lateDeliveryGate = yield* Deferred.make<void>();
             parentTerminalGates.set(lateParentThreadId, lateParentGate);
             deliveryTerminalGates.set(lateParentThreadId, lateDeliveryGate);
-            yield* SubscriptionRef.set(continuationOffers, []);
             yield* orchestrator.dispatch({
               type: "thread.create",
               createdBy: "user",
@@ -4730,17 +4806,6 @@ describe("orchestrator MCP toolkit", () => {
               interactionMode: "default",
               completionWake: "always",
             });
-            const taskFromDispatch = (result: typeof earlyLateDelivery) => {
-              const taskEvent = result.storedEvents.find(
-                (stored) =>
-                  stored.event.type === "subagent.updated" &&
-                  stored.event.payload.origin === "app_owned",
-              );
-              if (taskEvent?.event.type !== "subagent.updated") {
-                throw new Error("Late completion delegated task projection missing.");
-              }
-              return taskEvent.event.payload;
-            };
             const earlyLateTask = taskFromDispatch(earlyLateDelivery);
             const lateTask = taskFromDispatch(lateChild);
             const thirdLateChild = yield* orchestrator.dispatch({
@@ -5219,14 +5284,15 @@ describe("orchestrator MCP toolkit", () => {
               removedDelivery.subagents.find((task) => task.id === removeTask.id),
             ).toMatchObject({ result: expect.any(String), status: "completed" });
             yield* expectOffersToStay(lateParentThreadId, removeParentRun.id, []);
-
+          });
+          const fanout = Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
             const fanoutParentThreadId = ThreadId.make("thread:mcp-fanout-parent");
             const fanoutParentGate = yield* Deferred.make<void>();
             const firstFanoutDeliveryGate = yield* Deferred.make<void>();
             const secondFanoutDeliveryGate = yield* Deferred.make<void>();
             parentTerminalGates.set(fanoutParentThreadId, fanoutParentGate);
             deliveryTerminalGates.set(fanoutParentThreadId, firstFanoutDeliveryGate);
-            yield* SubscriptionRef.set(continuationOffers, []);
             yield* orchestrator.dispatch({
               type: "thread.create",
               createdBy: "user",
@@ -5313,6 +5379,11 @@ describe("orchestrator MCP toolkit", () => {
                       runId: childRun.id,
                       reason: "Finish this fan-out child.",
                     });
+                    yield* waitForProjection(orchestrator, childThreadId, (projection) =>
+                      projection.runs.some(
+                        (run) => run.id === childRun.id && run.status === "interrupted",
+                      ),
+                    );
                   }),
                 { discard: true },
               );
@@ -5528,9 +5599,24 @@ describe("orchestrator MCP toolkit", () => {
                 thirdFanoutDelivery.messageId,
               ]),
             );
-          }).pipe(Effect.provide(layerTest));
+          });
+          yield* { mcp, late, fanout }[scenario].pipe(Effect.provide(layerTest));
         }),
-      ),
+      );
+    return run;
+  };
+
+  it.live(
+    "delegates cross-provider tasks, polls and cancels children, and creates ordinary threads",
+    delegationScenario("mcp"),
+  );
+  it.live(
+    "reserves successor deliveries and honors queue removal after late completions",
+    delegationScenario("late"),
+  );
+  it.live(
+    "coalesces fan-out completions into successive delivery generations",
+    delegationScenario("fanout"),
   );
 
   it.live.each([

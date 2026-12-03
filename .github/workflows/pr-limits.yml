@@ -4,9 +4,9 @@ name: PR Limits
 #
 # Nothing is labeled, commented on, or closed until the repository variable
 # PR_LIMITS_ENFORCE is "true". Non-default dispatches always run read-only.
+# The repository policy rejects pull_request_target before a runner starts.
+# Keep scheduled/manual maintenance without opening a failing run for every PR.
 on:
-  pull_request_target:
-    types: [opened, reopened]
   schedule:
     - cron: "23 5 * * *"
   workflow_dispatch:

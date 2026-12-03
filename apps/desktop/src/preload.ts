@@ -388,6 +388,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     },
   },
   preview: {
+    openProtonPass: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_PROTON_PASS_CHANNEL, tabId),
     getHostedEnvironmentIds: () =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_HOSTED_ENVIRONMENTS_GET_CHANNEL),
     onHostedEnvironmentsChange: (listener) => {

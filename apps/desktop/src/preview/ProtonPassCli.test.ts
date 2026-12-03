@@ -14,9 +14,10 @@ import {
   runProtonPassEffect,
 } from "./ProtonPassCli.ts";
 
-it("lists metadata only and resolves just the explicitly selected item's two fields", async () => {
+const supportedVersions = ["2.4.2", "2.5.0", "2.7.0", "2.7.1", "2.8.0"];
+it.each(supportedVersions)("CLI %s lists metadata and reads selected fields", async (version) => {
   const run = vi.fn(async (args: readonly string[]) => {
-    if (args[0] === "--version") return "Proton Pass CLI 2.4.2 (fixture)\n";
+    if (args[0] === "--version") return `Proton Pass CLI ${version} (fixture)\n`;
     if (args[0] === "vault")
       return JSON.stringify({ vaults: [{ share_id: "v", name: "Personal" }] });
     if (args[1] === "list")
@@ -49,8 +50,9 @@ it("lists metadata only and resolves just the explicitly selected item's two fie
   ]);
   expect(run.mock.calls.flatMap(([args]) => args)).not.toContain("--show-secrets");
 });
-it("refuses an unqualified CLI version before any metadata or secret request", async () => {
-  const run = vi.fn(async () => "Proton Pass CLI 1.0.0\n");
+const unsupportedVersions = ["2.4.1", "3.0.0", "2.7.0-rc.1", "2.4.2.1"];
+it.each(unsupportedVersions)("rejects CLI %s before reading vault data", async (version) => {
+  const run = vi.fn(async () => `Proton Pass CLI ${version}\n`);
   await expect(makeProtonPassProvider(run).vaults()).rejects.toMatchObject({
     state: "unsupported",
   });

@@ -18,6 +18,7 @@ import { dispatchKeyboardCommand } from "../keyboard/keyboardCommands";
 import type { PreviewableServer } from "./useDiscoveredLocalServers";
 
 const mocks = vi.hoisted(() => ({
+  openProtonPass: vi.fn(async (_tabId: string) => true),
   goBack: vi.fn(async (_tabId: string) => undefined),
   goForward: vi.fn(async (_tabId: string) => undefined),
   refresh: vi.fn(async (_tabId: string) => undefined),
@@ -64,6 +65,7 @@ vi.mock(import("./previewBridge"), async (original) => ({
   ...(await original()),
   previewBridge: {
     navigate: mocks.navigate,
+    openProtonPass: mocks.openProtonPass,
     pickElement: mocks.pickElement,
     annotationVoice: { onEvent: () => () => {}, update: async () => {} },
     setAnnotationSendEnabled: mocks.setAnnotationSendEnabled,
@@ -262,6 +264,19 @@ function setup() {
 }
 
 describe("PreviewView", () => {
+  it("shows Proton Pass in the local browser toolbar, not on a remote stream", async () => {
+    setup();
+    await using screen = await render(view());
+    const button = page.getByRole("button", { name: "Open Proton Pass" });
+    await expect.element(button).toBeVisible();
+    await userEvent.click(button);
+    expect(mocks.openProtonPass).toHaveBeenCalledWith(TEST_RUNTIME_TAB_ID);
+
+    mocks.streamedServerTab = true;
+    await screen.rerender(view());
+    await expect.element(button).not.toBeInTheDocument();
+  });
+
   it("uses the visible browser for keyboard history, reload and URL focus while respecting history availability", async () => {
     setup();
     await using screen = await render(view());

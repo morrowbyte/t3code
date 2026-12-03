@@ -61,6 +61,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     readonly getSnapshot: Effect.Effect<ServerProvider>;
     readonly publishSnapshot: (snapshot: ServerProvider) => Effect.Effect<void>;
   }) => Effect.Effect<void>;
+  readonly retainVersionAdvisoryWhileRechecking?: boolean;
   readonly refreshInterval?: Duration.Input;
   readonly refreshOnInterval?: boolean | ((snapshot: ServerProvider) => boolean);
   readonly checkProviderOnSettingsChange?: (previous: Settings, next: Settings) => boolean;
@@ -191,58 +192,80 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         return snapshot;
       }
     }
-    const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
-      snapshotStateRef,
-      (state) => {
-        const generation = input.enrichSnapshot
-          ? state.enrichmentGeneration + 1
-          : state.enrichmentGeneration;
-        // Failed reads retain limits only for the same account and original workspace.
-        const previous = state.snapshot.auth;
-        const differs = (a: string | undefined, b: string | undefined) =>
-          a !== undefined && b !== undefined && a !== b;
-        const switchedAccount =
-          differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
-          (probedSnapshot.auth.workspaceId !== undefined &&
-            probedSnapshot.auth.workspaceId !== previous.workspaceId);
-        const usageLimits = switchedAccount
-          ? probedSnapshot.usageLimits
-          : probedSnapshot.usageLimits === undefined &&
-              state.snapshot.usageLimits !== usageBeforeProbe
-            ? state.snapshot.usageLimits
-            : resolveUsageLimitsAfterProbe({
-                published: state.snapshot.usageLimits,
-                probed: probedSnapshot.usageLimits,
-              });
-        const workspaceId =
-          usageLimits === probedSnapshot.usageLimits ? undefined : state.snapshot.auth.workspaceId;
-        const usageAuthLabel =
-          !switchedAccount && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
-            ? state.usageAuthLabel
-            : undefined;
-        const labeledProbe =
-          usageAuthLabel === undefined
-            ? probedSnapshot
-            : {
-                ...probedSnapshot,
-                auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
-              };
-        const snapshot = withUsageLimits(
-          workspaceId && !probedSnapshot.auth.workspaceId
-            ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
-            : labeledProbe,
-          usageLimits,
-        );
-        return [
-          { snapshot, generation },
-          { snapshot, enrichmentGeneration: generation, usageAuthLabel, checked: true },
-        ] as const;
-      },
-    );
+    const next = yield* Ref.modify(snapshotStateRef, (state) => {
+      const generation = input.enrichSnapshot
+        ? state.enrichmentGeneration + 1
+        : state.enrichmentGeneration;
+      // Failed reads retain limits only for the same account and original workspace.
+      const previous = state.snapshot.auth;
+      const differs = (a: string | undefined, b: string | undefined) =>
+        a !== undefined && b !== undefined && a !== b;
+      const switchedAccount =
+        differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
+        (probedSnapshot.auth.workspaceId !== undefined &&
+          probedSnapshot.auth.workspaceId !== previous.workspaceId);
+      const usageLimits = switchedAccount
+        ? probedSnapshot.usageLimits
+        : probedSnapshot.usageLimits === undefined &&
+            state.snapshot.usageLimits !== usageBeforeProbe
+          ? state.snapshot.usageLimits
+          : resolveUsageLimitsAfterProbe({
+              published: state.snapshot.usageLimits,
+              probed: probedSnapshot.usageLimits,
+            });
+      const workspaceId =
+        usageLimits === probedSnapshot.usageLimits ? undefined : state.snapshot.auth.workspaceId;
+      const usageAuthLabel =
+        !switchedAccount && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
+          ? state.usageAuthLabel
+          : undefined;
+      const labeledProbe =
+        usageAuthLabel === undefined
+          ? probedSnapshot
+          : {
+              ...probedSnapshot,
+              auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
+            };
+      const enrichmentSnapshot = withUsageLimits(
+        workspaceId && !probedSnapshot.auth.workspaceId
+          ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
+          : labeledProbe,
+        usageLimits,
+      );
+      // The base probe does not check the latest release. Keep the last confirmed advice
+      // visible until enrichment answers, but never carry it to new settings or a new binary.
+      const previousSnapshot = state.snapshot;
+      const previousAdvisory = previousSnapshot.versionAdvisory;
+      const installedVersion = (provider: ServerProvider) =>
+        provider.installedVersion === undefined ? provider.version : provider.installedVersion;
+      const version = installedVersion(enrichmentSnapshot);
+      const snapshot =
+        input.retainVersionAdvisoryWhileRechecking === true &&
+        input.enrichSnapshot !== undefined &&
+        !input.haveSettingsChanged(previousSettings, nextSettings) &&
+        previousSnapshot.enabled &&
+        previousSnapshot.installed &&
+        previousSnapshot.status === "ready" &&
+        enrichmentSnapshot.enabled &&
+        enrichmentSnapshot.installed &&
+        enrichmentSnapshot.status === "ready" &&
+        enrichmentSnapshot.versionAdvisory === undefined &&
+        enrichmentSnapshot.instanceId === previousSnapshot.instanceId &&
+        enrichmentSnapshot.driver === previousSnapshot.driver &&
+        version !== null &&
+        version === installedVersion(previousSnapshot) &&
+        previousAdvisory?.currentVersion === version
+          ? { ...enrichmentSnapshot, versionAdvisory: previousAdvisory }
+          : enrichmentSnapshot;
+      return [
+        { snapshot, enrichmentSnapshot, generation },
+        { snapshot, enrichmentGeneration: generation, usageAuthLabel, checked: true },
+      ] as const;
+    });
     yield* Ref.set(settingsRef, nextSettings);
-    yield* PubSub.publish(changesPubSub, nextSnapshot);
-    yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
-    return nextSnapshot;
+    yield* PubSub.publish(changesPubSub, next.snapshot);
+    yield* restartSnapshotEnrichment(nextSettings, next.enrichmentSnapshot, next.generation);
+    return next.snapshot;
   });
   const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
     refreshSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
