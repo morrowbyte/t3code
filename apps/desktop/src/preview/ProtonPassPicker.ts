@@ -13,6 +13,8 @@ import {
   type ProtonPassProvider,
 } from "./ProtonPassCli.ts";
 
+const PROTON_PASS_FOCUS_WORLD_ID = 391;
+
 // WebContents.focus alone can leave the embedder's activeElement outside its webview.
 export async function restoreAutofillWebviewFocus(
   owner: Electron.BrowserWindow,
@@ -28,14 +30,21 @@ export async function restoreAutofillWebviewFocus(
     const matches = [...document.querySelectorAll('webview')].filter(element =>
       element.isConnected && element.ownerDocument === document &&
       typeof element.getWebContentsId === 'function' && element.getWebContentsId() === ${contents.id});
-    if (matches.length !== 1 || !document.hasFocus() || document.visibilityState !== 'visible') return false;
+    if (matches.length !== 1 || document.visibilityState !== 'visible') return false;
     const webview = matches[0];
     webview.focus();
-    return webview.isConnected && document.activeElement === webview && document.hasFocus();
+    return webview.isConnected && document.activeElement === webview;
   })()`);
   if (!current() || focused !== true) throw new AutofillUnavailable();
   contents.focus();
   if (!current() || !contents.isFocused()) throw new AutofillUnavailable();
+  // On Wayland, an active guest can own document focus while its embedder reports false.
+  // Verify the exact guest in an isolated JS world instead of asking the host document.
+  const guestFocused: unknown = await contents.executeJavaScriptInIsolatedWorld(
+    PROTON_PASS_FOCUS_WORLD_ID,
+    [{ code: 'document.visibilityState === "visible" && document.hasFocus()' }],
+  );
+  if (guestFocused !== true || !current() || !contents.isFocused()) throw new AutofillUnavailable();
 }
 // A modal takes focus from its guest. Track the guest's lifecycle, not its focus.
 export function watchProtonPassTarget(contents: Electron.WebContents) {
@@ -59,6 +68,31 @@ export function watchProtonPassTarget(contents: Electron.WebContents) {
   };
 }
 
+// A Wayland compositor can report the parent focus event after the modal closes.
+export async function waitForPickerOwnerFocus(owner: Electron.BrowserWindow, signal?: AbortSignal) {
+  if (signal?.aborted || owner.isDestroyed() || owner.isMinimized()) return false;
+  if (owner.isFocused()) return true;
+  return new Promise<boolean>((resolve) => {
+    const finish = (focused: boolean) => {
+      clearTimeout(timeout);
+      owner.off("focus", onFocus);
+      owner.off("closed", onClosed);
+      signal?.removeEventListener("abort", onClosed);
+      resolve(focused);
+    };
+    const onFocus = () =>
+      finish(!signal?.aborted && !owner.isDestroyed() && !owner.isMinimized() && owner.isFocused());
+    const onClosed = () => finish(false);
+    // @effect-diagnostics-next-line globalTimers:off -- Bounds the native Electron focus event outside an Effect fiber.
+    const timeout = setTimeout(onClosed, 500);
+    owner.on("focus", onFocus);
+    owner.on("closed", onClosed);
+    signal?.addEventListener("abort", onClosed, { once: true });
+    if (signal?.aborted) onClosed();
+    else if (owner.isFocused()) onFocus();
+  });
+}
+
 export interface PickerLogin {
   readonly title: string;
   readonly vault: string;
@@ -68,8 +102,11 @@ export interface PickerData {
   readonly items: readonly PickerLogin[];
   readonly message: string;
   readonly searchingVaults?: true;
+  readonly catalog?: "unavailable" | "partial";
 }
-export type PickerSelection = { action: "fill" | "remove"; index: number } | { action: "resume" };
+export type PickerSelection =
+  | { action: "fill" | "fill-once" | "remember" | "remove"; index: number }
+  | { action: "resume" };
 
 interface PickerUi {
   choose(
@@ -114,6 +151,9 @@ export function makeProtonPassPicker(
         for (const reference of bound ?? []) add(reference, "", true);
         let message = bound ? "" : "Saved logins could not be loaded.";
         initial.resolve({ items: [...items], message, searchingVaults: true });
+        let catalog: PickerData["catalog"];
+        let loadedVaults = 0;
+        let failureMessage: string | undefined;
         try {
           const vaults = listingSignal.aborted ? [] : await provider.vaults(listingSignal);
           // Bound concurrent CLI processes even for accounts with many vaults.
@@ -126,19 +166,28 @@ export function makeProtonPassPicker(
             if (listingSignal.aborted) break;
             for (const [index, result] of results.entries()) {
               if (result.status === "rejected") {
-                message ||= "Some vaults could not be loaded.";
+                catalog = "partial";
+                if (isProtonPassUnavailable(result.reason))
+                  failureMessage ||= result.reason.message;
                 continue;
               }
+              loadedVaults++;
               const vault = batch[index]!.title.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 100);
               for (const reference of result.value) add(reference, vault, false);
             }
           }
+          if (catalog) {
+            if (loadedVaults === 0) catalog = "unavailable";
+            message =
+              catalog === "partial"
+                ? "Some vaults could not be loaded."
+                : failureMessage || "Could not load Proton Pass vaults.";
+          }
         } catch (error) {
-          message ||= isProtonPassUnavailable(error)
-            ? error.message
-            : "Could not load Proton Pass.";
+          catalog = "unavailable";
+          message = isProtonPassUnavailable(error) ? error.message : "Could not load Proton Pass.";
         }
-        return { items, message };
+        return { items, message, ...(catalog ? { catalog } : {}) };
       })();
       const selection = await ui.choose(target, data, initial.promise, lifetime);
       listing.abort();
@@ -149,7 +198,9 @@ export function makeProtonPassPicker(
         return;
       }
       const entry = Number.isSafeInteger(selection.index) ? entries[selection.index] : undefined;
-      if (!entry || (selection.action === "remove" && !entry.linked)) return;
+      if (!entry) return;
+      if ((selection.action === "remove" || selection.action === "fill") && !entry.linked) return;
+      if (selection.action === "remember" && entry.linked) return;
       if (selection.action === "remove") {
         await ui.restoreFocus();
         await service.unlink(target, entry.reference);
@@ -162,7 +213,11 @@ export function makeProtonPassPicker(
         if (!(await ui.confirmHttp(target.origin)) || lifetime?.aborted) return;
         await ui.restoreFocus();
       }
-      if (!entry.linked) {
+      if (selection.action === "fill-once") {
+        await service.fillOnce(target, entry.reference, http ? target.origin : undefined);
+        return;
+      }
+      if (selection.action === "remember") {
         const selected = await service.link(target, async () => entry.reference);
         if (!selected) return;
       }
@@ -254,6 +309,7 @@ export function makeNativeProtonPassPickerUi(
         picker.destroy();
         if (owner.isDestroyed() || owner.isMinimized()) return;
         owner.focus();
+        if (!(await waitForPickerOwnerFocus(owner, signal)) || signal?.aborted) return;
         return selected as PickerSelection;
       } finally {
         signal?.removeEventListener("abort", dismiss);

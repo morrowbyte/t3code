@@ -806,6 +806,9 @@ export const make = Effect.gen(function* () {
     const relay: CdpRelayConnection = createCdpRelayConnection(
       {
         send: (method, params, sessionId, owner) => {
+          // Title and viewport observation start with a browser-owned metadata read.
+          // It needs no painted frame, focus emulation, or wait on a pending focus change.
+          if (method === "Page.getFrameTree") return send(method, params, sessionId);
           // A child session's screencast is not the page's, such as a late one on a detached session.
           const stream =
             sessionId === undefined && method === "Page.startScreencast"

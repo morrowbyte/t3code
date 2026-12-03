@@ -577,6 +577,7 @@ describe("OrchestratorMcpService", () => {
       const parentRootNodeId = NodeId.make("node:mcp-next-parent");
       let finished = false;
       let pendingRequest = false;
+      const dispatched = yield* Ref.make<ReadonlyArray<string>>([]);
       const parentProjection = () =>
         ({
           thread: { id: parentThreadId, projectId, deletedAt: null },
@@ -640,7 +641,10 @@ describe("OrchestratorMcpService", () => {
               run: childRun() as unknown as OrchestrationV2ThreadProjection["runs"][number],
               timedOut: !finished,
             }),
-          dispatch: () => Effect.succeed({} as never),
+          dispatch: (command) =>
+            Ref.update(dispatched, (types) => [...types, command.type]).pipe(
+              Effect.as({} as never),
+            ),
         }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -670,6 +674,9 @@ describe("OrchestratorMcpService", () => {
         const running = yield* service.taskStatus(scope, taskId);
         assert.equal(running.status, "running");
         assert.equal(running.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+        assert.include(running.next, "If the user asks for an update");
+        assert.include(running.next, "Do not wait or poll");
+        assert.deepEqual(yield* Ref.get(dispatched), []);
         for (const [webOrigin, expectedLink] of [
           [undefined, "[Child task](t3-thread://v2/environment:mcp-next/thread:mcp-next-child)"],
           [
@@ -717,6 +724,9 @@ describe("OrchestratorMcpService", () => {
         const completed = yield* service.taskStatus(scope, taskId);
         assert.equal(completed.status, "completed");
         assert.notProperty(completed, "next");
+        assert.deepEqual(yield* Ref.get(dispatched), [
+          "delegated_task.completion-delivery.acknowledge",
+        ]);
         const waited = yield* service.waitForThread(scope, { threadId: childThreadId });
         assert.equal(waited.status, "completed");
         assert.notProperty(waited, "next");
@@ -2986,7 +2996,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           providerThreadId: null,
           childThreadId,
           nativeTaskRef: null,
-          prompt: "Summarize the diff.",
+          prompt: "Summarize the diff. Do not edit any files.",
           title: null,
           model: "gpt-5.4",
           status: "running",
@@ -3023,9 +3033,12 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ),
               ),
             dispatch: (command) =>
-              Ref.update(dispatched, (commands) => [...commands, command]).pipe(
-                Effect.andThen(Ref.set(accepted, true)),
-                Effect.as({
+              Effect.gen(function* () {
+                const replayed = yield* Ref.get(accepted);
+                yield* Ref.update(dispatched, (commands) => [...commands, command]);
+                yield* Ref.set(accepted, true);
+                return {
+                  replayed,
                   sequence: 1,
                   storedEvents: [
                     {
@@ -3034,8 +3047,8 @@ describe("OrchestratorMcpService provider resolution", () => {
                       event: { type: "subagent.updated", payload: task },
                     },
                   ],
-                } as never),
-              ),
+                } as never;
+              }),
           }),
           providerRegistryLayer([
             providerSnapshot({
@@ -3060,7 +3073,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const first = yield* service.delegateTask(scope, {
-            task: "Summarize the diff.",
+            task: "Summarize the diff. Do not edit any files.",
             target: { driverKind: ProviderDriverKind.make("codex") },
             mode: "async",
             clientRequestId: "delegate-driver-retry-after-disable-1",
@@ -3070,15 +3083,28 @@ describe("OrchestratorMcpService provider resolution", () => {
           yield* Ref.set(everyCandidateDisabled, true);
 
           const retry = yield* service.delegateTask(scope, {
-            task: "Summarize the diff.",
+            task: "Summarize the diff. Do not edit any files.",
             target: { driverKind: ProviderDriverKind.make("codex") },
             mode: "async",
             clientRequestId: "delegate-driver-retry-after-disable-1",
           });
           assert.equal(retry.status, "running");
 
+          const correction = yield* service
+            .delegateTask(scope, {
+              task: "Correction: review only the test changes. Do not edit any files.",
+              target: { driverKind: ProviderDriverKind.make("codex") },
+              mode: "async",
+              clientRequestId: "delegate-driver-retry-after-disable-1",
+            })
+            .pipe(Effect.flip);
+          assert.equal(correction.code, "invalid_request");
+          assert.include(correction.message, taskId);
+          assert.include(correction.message, "did not receive the changed brief");
+          assert.equal(task.prompt, "Summarize the diff. Do not edit any files.");
+
           const commands = yield* Ref.get(dispatched);
-          assert.equal(commands.length, 2);
+          assert.equal(commands.length, 3);
           const retryCommand = commands[1] as {
             modelSelection: { instanceId: string; model: string };
           };
@@ -4703,6 +4729,24 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
+    it.effect("does not suggest a broader mode when the provider offers no compatible mode", () =>
+      Effect.gen(function* () {
+        const error = yield* resolveRuntimeMode("auto", "inherit", {
+          ...muse,
+          supportedRuntimeModes: ["full-access"],
+        }).pipe(Effect.flip);
+        assert.equal(error.code, "invalid_request");
+        assert.include(
+          error.message,
+          "No mode offered by this provider fits the parent mode auto.",
+        );
+        assert.include(error.message, "Choose a provider that supports auto.");
+        assert.notInclude(error.message, "explicitly request");
+        const escalation = yield* resolveRuntimeMode("auto", "full-access", muse).pipe(Effect.flip);
+        assert.equal(escalation.code, "runtime_mode_escalation_denied");
+      }),
+    );
+
     it.effect(
       "preserves inherited modes or reports an unsupported mode before creating a child",
       () =>
@@ -4712,7 +4756,8 @@ describe("OrchestratorMcpService provider resolution", () => {
             const error = yield* resolveRuntimeMode("auto", requested, muse).pipe(Effect.flip);
             assert.equal(error.code, "invalid_request");
             assert.include(error.message, "auto");
-            assert.include(error.message, "approval-required, full-access");
+            assert.include(error.message, "explicitly request one of: approval-required.");
+            assert.notInclude(error.message, "full-access");
             const fullAccessError = yield* resolveRuntimeMode("full-access", requested, {
               ...muse,
               supportedRuntimeModes: ["approval-required"],

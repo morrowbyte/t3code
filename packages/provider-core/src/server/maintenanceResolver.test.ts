@@ -2111,7 +2111,21 @@ it.layer(
           env: {},
           platform: "linux",
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+        expect(capabilities.installSource).toBe("nix");
         expect(capabilities.update).toBeNull();
+        const advisory = createProviderVersionAdvisory({
+          driver: definition.provider,
+          currentVersion: "1.0.0",
+          latestVersion: "2.0.0",
+          maintenanceCapabilities: capabilities,
+        });
+        expect(advisory).toMatchObject({
+          status: "behind_latest",
+          installSource: "nix",
+          canUpdate: false,
+          canInstallVersion: false,
+          updateCommand: null,
+        });
         expect(makeTargetedProviderUpdateAction(capabilities, "2.0.0")).toBeNull();
       }
     }),

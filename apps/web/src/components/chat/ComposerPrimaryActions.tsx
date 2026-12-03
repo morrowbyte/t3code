@@ -47,6 +47,7 @@ interface ComposerPrimaryActionsProps {
   isRunning: boolean;
   canInterrupt: boolean;
   runId?: string | null;
+  stopState?: ComposerStopState;
   followUpBehavior?: "queue" | "steer";
   canSteer?: boolean;
   alternateShortcutLabel?: string | null;
@@ -104,16 +105,17 @@ const preventPointerFocus: PointerEventHandler<HTMLElement> = (event) => {
 
 type StopPhase = "pending" | "timedOut" | "landed" | null;
 
-function useStopPhase(input: {
+export function useComposerStopPhase(input: {
+  threadKey?: string;
   runId: string | null;
   canInterrupt: boolean;
   canOperateThread: boolean;
 }) {
-  const { runId, canInterrupt, canOperateThread } = input;
+  const { threadKey, runId, canInterrupt, canOperateThread } = input;
   const [stopPhase, setStopPhase] = useState<StopPhase>(null);
-  const [stopRunId, setStopRunId] = useState(runId);
-  if (runId !== null && stopRunId !== runId) {
-    setStopRunId(runId);
+  const [owner, setOwner] = useState({ threadKey, runId });
+  if (owner.threadKey !== threadKey || (runId !== null && owner.runId !== runId)) {
+    setOwner({ threadKey, runId });
     setStopPhase(null);
   } else if (canOperateThread) {
     // Losing permission also clears canInterrupt; it does not acknowledge the stop.
@@ -135,6 +137,8 @@ function useStopPhase(input: {
   return [stopPhase, setStopPhase] as const;
 }
 
+export type ComposerStopState = ReturnType<typeof useComposerStopPhase>;
+
 function StopGenerationButton({
   stopPhase,
   canOperateThread,
@@ -151,33 +155,54 @@ function StopGenerationButton({
   onInterrupt: () => void;
 }) {
   const isStopDisabled = stopPhase === "pending";
+  const canRetry = stopPhase === "timedOut";
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <button
-            type="button"
-            className={cn(
-              "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-control-highlight transition-colors duration-150 hover:bg-destructive active:inset-shadow-control-pressed active:shadow-none disabled:cursor-default disabled:opacity-64 disabled:hover:bg-destructive/90 [&_svg]:pointer-events-none",
-              insidePendingAction ? "size-8 sm:size-7" : "size-8 sm:h-8 sm:w-8",
-            )}
-            onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
-            disabled={!canOperateThread || isStopDisabled}
-            onClick={() => {
-              if (!canOperateThread || isStopDisabled) return;
-              onStopRequested();
-              onInterrupt();
-            }}
-            aria-label={stopPhase === "pending" ? "Stopping" : "Stop generation"}
-          />
-        }
-      >
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-          <rect x="2" y="2" width="8" height="8" rx="1.5" />
-        </svg>
-      </TooltipTrigger>
-      <TooltipPopup>{stopPhase === "pending" ? "Stopping…" : "Interrupt"}</TooltipPopup>
-    </Tooltip>
+    <>
+      <span role="status" className="sr-only">
+        {canRetry ? "The stop request has not been confirmed." : ""}
+      </span>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              className={cn(
+                "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-control-highlight transition-colors duration-150 hover:bg-destructive active:bg-destructive/90 active:inset-shadow-control-pressed focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:cursor-default disabled:opacity-64 disabled:hover:bg-destructive/90 [&_svg]:pointer-events-none",
+                insidePendingAction ? "h-8 sm:h-7" : "h-8",
+                canRetry
+                  ? "px-2.5 text-xs font-medium whitespace-nowrap"
+                  : insidePendingAction
+                    ? "w-8 sm:w-7"
+                    : "w-8",
+              )}
+              onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
+              disabled={!canOperateThread || isStopDisabled}
+              onClick={() => {
+                if (!canOperateThread || isStopDisabled) return;
+                onStopRequested();
+                onInterrupt();
+              }}
+              aria-label={isStopDisabled ? "Stopping" : canRetry ? "Retry stop" : "Stop generation"}
+            />
+          }
+        >
+          {canRetry ? (
+            "Retry stop"
+          ) : (
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <rect x="2" y="2" width="8" height="8" rx="1.5" />
+            </svg>
+          )}
+        </TooltipTrigger>
+        <TooltipPopup>
+          {isStopDisabled
+            ? "Stopping…"
+            : canRetry
+              ? "Stop not confirmed. Send the stop request again."
+              : "Interrupt"}
+        </TooltipPopup>
+      </Tooltip>
+    </>
   );
 }
 
@@ -187,6 +212,7 @@ export function CollapsedComposerStopAction({
   canOperateThread,
   canInterrupt,
   runId,
+  stopState,
   hasSendableContent,
   isEditingQueuedMessage,
   onInterrupt,
@@ -194,18 +220,38 @@ export function CollapsedComposerStopAction({
   children: ReactNode;
   canOperateThread: boolean;
   canInterrupt: boolean;
-  runId: string | null;
+  runId?: string | null;
+  stopState?: ComposerStopState;
   hasSendableContent: boolean;
   isEditingQueuedMessage: boolean;
   onInterrupt: () => void;
 }) {
-  const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
+  const localStopState = useComposerStopPhase({
+    runId: runId ?? null,
+    canInterrupt,
+    canOperateThread,
+  });
+  const [stopPhase, setStopPhase] = stopState ?? localStopState;
   if (
     !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
     hasSendableContent ||
     isEditingQueuedMessage
   ) {
-    return children;
+    return (
+      <span
+        className="contents"
+        onClickCapture={
+          stopPhase === "landed"
+            ? (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            : undefined
+        }
+      >
+        {children}
+      </span>
+    );
   }
   return (
     <span
@@ -233,6 +279,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   isRunning,
   canInterrupt,
   runId = null,
+  stopState,
   followUpBehavior = "steer",
   canSteer = true,
   alternateShortcutLabel = null,
@@ -257,7 +304,12 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   keepFullHistory = false,
   onToggleKeepFullHistory,
 }: ComposerPrimaryActionsProps) {
-  const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
+  const localStopState = useComposerStopPhase({
+    runId: runId ?? null,
+    canInterrupt,
+    canOperateThread,
+  });
+  const [stopPhase, setStopPhase] = stopState ?? localStopState;
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
     : undefined;

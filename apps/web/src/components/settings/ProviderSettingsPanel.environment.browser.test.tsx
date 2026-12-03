@@ -621,3 +621,52 @@ describe("EnvironmentProviderSettings health check interval", () => {
     expect(state.updateSettings).not.toHaveBeenCalled();
   });
 });
+
+it.each([16, 20])(
+  "explains a Nix-managed provider update without offering to run it at %dpx",
+  async (fontSize) => {
+    await setup();
+    await page.viewport(420, 820);
+    using stack = new DisposableStack();
+    const oldFont = document.documentElement.style.fontSize;
+    document.documentElement.style.fontSize = `${fontSize}px`;
+    stack.defer(() => {
+      document.documentElement.style.fontSize = oldFont;
+    });
+    const codex = provider();
+    const versionAdvisory = {
+      ...codex.versionAdvisory!,
+      installSource: "nix" as const,
+      canUpdate: false,
+      updateCommand: null,
+      message:
+        "Version 1.1.0 is out. T3 Code runs /nix/store/fake-codex/bin/codex; update it with the app or tool that installed it.",
+    };
+    await setProviders([{ ...codex, versionAdvisory }]);
+    await using _screen = await render(panel());
+    const details = page.getByRole("button", { name: "Managed by Nix, view details" }).first();
+    await expect.element(details).toBeVisible();
+    expect(details.element().textContent?.trim()).toBe("Managed by Nix");
+    (details.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    const popover = page.getByRole("dialog", { name: "Managed by Nix" });
+    await expect.element(popover.getByText(/Upstream v1\.1\.0 is available/)).toBeVisible();
+    await expect.element(popover.getByText(/NixOS or Home Manager/)).toBeVisible();
+    await expect.element(popover.getByText(/Refresh provider status/)).toBeVisible();
+    expect(popover.element().getBoundingClientRect().right).toBeLessThanOrEqual(420);
+    await expect
+      .element(popover.getByRole("button", { name: "Update now" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(popover.getByRole("button", { name: "Copy update command" }))
+      .not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(details).toHaveFocus();
+    await userEvent.click(page.getByRole("button", { name: "Refresh provider status" }));
+    expect(state.refresh).toHaveBeenCalledWith({
+      environmentId,
+      input: { refreshModels: true, reloadSecrets: true },
+    });
+    expect(state.updateProvider).not.toHaveBeenCalled();
+  },
+);

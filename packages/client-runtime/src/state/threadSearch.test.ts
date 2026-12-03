@@ -64,15 +64,20 @@ it("ignores invalid search keys", () => {
     const state = registry.get(searchAtom(makeThreadSearchKey([envA], "a".repeat(201))));
     const malformedState = registry.get(searchAtom("not json{{"));
 
-    expect(state).toEqual({ matches: [], isLoading: false, rows: [] });
-    expect(malformedState).toEqual({ matches: [], isLoading: false, rows: [] });
+    expect(state).toEqual({ matches: [], isLoading: false, failedEnvironmentCount: 0, rows: [] });
+    expect(malformedState).toEqual({
+      matches: [],
+      isLoading: false,
+      failedEnvironmentCount: 0,
+      rows: [],
+    });
     expect(searchCount).toBe(0);
   } finally {
     registry.dispose();
   }
 });
 
-it("merges successful environments and silently ignores failures", () => {
+it("keeps successful search results and reports and retries only failed machines", () => {
   const result: OrchestrationSearchThreadsResult = {
     matches: [
       {
@@ -84,28 +89,42 @@ it("merges successful environments and silently ignores failures", () => {
       },
     ],
   };
-  const searchAtom = createThreadSearchResultsAtomFamily<Error>({
+  const attempts = new Map<EnvironmentId, number>();
+  const search = createThreadSearchResultsAtomFamily<Error>({
     getSearchAtom: (environmentId) =>
-      environmentId === envA
-        ? Atom.make(AsyncResult.success(result))
-        : Atom.make(
-            AsyncResult.failure<OrchestrationSearchThreadsResult, Error>(
-              Cause.fail(new Error("unsupported rpc")),
-            ),
-          ),
+      Atom.make(() => {
+        const attempt = (attempts.get(environmentId) ?? 0) + 1;
+        attempts.set(environmentId, attempt);
+        if (environmentId === envA) return AsyncResult.success(result);
+        if (attempt === 1)
+          return AsyncResult.failure<OrchestrationSearchThreadsResult, Error>(
+            Cause.fail(new Error("disconnected")),
+          );
+        return AsyncResult.success({ matches: [] });
+      }),
     labelPrefix: "test:thread-search",
-  }).results;
-  const registry = AtomRegistry.make();
-
-  const state = registry.get(searchAtom(makeThreadSearchKey([envB, envA], "needle")));
-  expect(state).toEqual({
-    matches: [{ ...result.matches[0], environmentId: envA }],
-    isLoading: false,
-    rows: [],
   });
-  expect(threadSearchMatchKey(state.matches[0]!)).toBe('["env-a","thread-a"]');
+  const registry = AtomRegistry.make();
+  const key = makeThreadSearchKey([envB, envA], "needle");
+  const atom = search.results(key);
+  registry.mount(atom);
+  try {
+    const state = registry.get(atom);
+    expect(state).toEqual({
+      matches: [{ ...result.matches[0], environmentId: envA }],
+      isLoading: false,
+      failedEnvironmentCount: 1,
+      rows: [],
+    });
+    expect(threadSearchMatchKey(state.matches[0]!)).toBe('["env-a","thread-a"]');
 
-  registry.dispose();
+    search.retryFailed(registry, key);
+    expect(registry.get(atom)).toEqual({ ...state, failedEnvironmentCount: 0 });
+    expect(attempts.get(envA)).toBe(1);
+    expect(attempts.get(envB)).toBe(2);
+  } finally {
+    registry.dispose();
+  }
 });
 
 it("asks environments that omit older settled threads for their rows, with the caller's scope", () => {

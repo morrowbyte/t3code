@@ -129,7 +129,27 @@ export function getProviderVersionAdvisoryPresentation(
   readonly updateCommand: string | null;
   readonly emphasis: "normal" | "strong";
   readonly targetVersion: string | null;
+  readonly manualUpdate?: {
+    readonly label: string;
+    readonly instructions: string;
+  };
 } | null {
+  const manualUpdate =
+    advisory?.canUpdate === false && !advisory.updateCommand
+      ? advisory.installSource === "nix"
+        ? {
+            label: "Managed by Nix",
+            instructions:
+              "On this machine, update the package source in NixOS or Home Manager (for example, your flake input) and apply your configuration, or upgrade the existing Nix profile entry. If Executable is pinned to an old store path, change it too. Then choose Refresh provider status.",
+          }
+        : advisory.status === "behind_latest"
+          ? {
+              label: "Manual update",
+              instructions:
+                "Update the existing installation on this machine, then choose Refresh provider status. A global install may not replace the executable used by a workspace.",
+            }
+          : null
+      : null;
   const latestIsIncompatible =
     compatibility?.latestVersionStatus === "broken" ||
     compatibility?.latestVersionStatus === "unsupported";
@@ -155,6 +175,7 @@ export function getProviderVersionAdvisoryPresentation(
           : (advisory?.updateCommand ?? null),
       emphasis: compatibility.status === "graceful" ? "normal" : "strong",
       targetVersion,
+      ...(manualUpdate ? { manualUpdate } : {}),
     };
   }
   if (
@@ -171,14 +192,17 @@ export function getProviderVersionAdvisoryPresentation(
   const versionLabel = getProviderVersionLabel(version);
 
   return {
-    title: label,
+    title: manualUpdate?.label ?? label,
     detail:
-      advisory.message ??
-      (versionLabel
-        ? `${label}: install ${versionLabel}.`
-        : `${label}: install the latest provider version.`),
+      manualUpdate && advisory.installSource === "nix" && versionLabel
+        ? `Upstream ${versionLabel} is available. Your Nix inputs may not provide it yet.`
+        : (advisory.message ??
+          (versionLabel
+            ? `${label}: install ${versionLabel}.`
+            : `${label}: install the latest provider version.`)),
     updateCommand: advisory.updateCommand,
     emphasis: "normal" as const,
     targetVersion: null,
+    ...(manualUpdate ? { manualUpdate } : {}),
   };
 }

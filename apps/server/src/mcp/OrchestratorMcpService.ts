@@ -2440,6 +2440,7 @@ const make = Effect.gen(function* () {
         // ThreadManagementService.dispatch is the chokepoint for this command
         // type's own enablement check, using the same command id and its
         // receipt-replay exemption, so no separate assert runs here.
+        const brief = taskPrompt(input);
         const result = yield* threadManagement
           .dispatch({
             type: "delegated_task.request",
@@ -2449,7 +2450,7 @@ const make = Effect.gen(function* () {
             parentThreadId: parent.thread.id,
             parentRunId: parentRun.id,
             parentNodeId: parentRun.rootNodeId,
-            task: taskPrompt(input),
+            task: brief,
             taskFirstParagraph: firstDelegationParagraph(input.task),
             ...(input.title === undefined ? {} : { title: input.title }),
             modelSelection: target.modelSelection,
@@ -2483,6 +2484,14 @@ const make = Effect.gen(function* () {
         }
         const taskId = taskEvent.event.payload.id;
         const childThreadId = taskEvent.event.payload.childThreadId;
+        // A receipt replay does not replace the first message in the existing child.
+        // Don't report that a later correction was delivered when only the old brief was accepted.
+        if (result.replayed && taskEvent.event.payload.prompt !== brief) {
+          return yield* failure(
+            "invalid_request",
+            `This request ID already belongs to task ${taskId}, which did not receive the changed brief. Send the correction to the existing child${childThreadId === null ? "" : ` (${childThreadId})`} instead of retrying delegation with changed text.`,
+          );
+        }
         const childRunEvent = result.storedEvents.find(
           (stored) =>
             stored.event.type === "run.created" && stored.event.threadId === childThreadId,
