@@ -1051,7 +1051,12 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/update-release-package-versions.ts "${{ needs.preflight.outputs.version }}"
-          if [[ '${{ inputs.runner_backend }}' != self-hosted ]]; then
+          if [[ '${{ inputs.runner_backend }}' == boat ]]; then
+            # The pinned product source can predate the workflow's APT helper.
+            apt_helper="$GITHUB_WORKFLOW_SHA:scripts/morrowbyte/install-ubuntu-ci-deps.sh"
+            git cat-file -e "$apt_helper" || git fetch --no-tags origin "$GITHUB_WORKFLOW_SHA"
+            git show "$apt_helper" | bash -s -- libsecret-1-dev pkg-config
+          elif [[ '${{ inputs.runner_backend }}' != self-hosted ]]; then
             sudo apt-get update
             sudo apt-get install -y libsecret-1-dev pkg-config
           fi
@@ -1176,7 +1181,12 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           set -euo pipefail
-          if [[ '${{ inputs.runner_backend }}' != self-hosted ]]; then
+          if [[ '${{ inputs.runner_backend }}' == boat ]]; then
+            # The pinned product source can predate the workflow's APT helper.
+            apt_helper="$GITHUB_WORKFLOW_SHA:scripts/morrowbyte/install-ubuntu-ci-deps.sh"
+            git cat-file -e "$apt_helper" || git fetch --no-tags origin "$GITHUB_WORKFLOW_SHA"
+            git show "$apt_helper" | bash -s -- libsecret-1-dev pkg-config imagemagick xvfb dbus-x11 libgtk-3-0 libnss3 libgbm1 libasound2t64
+          elif [[ '${{ inputs.runner_backend }}' != self-hosted ]]; then
             sudo apt-get update
             sudo apt-get install -y libsecret-1-dev pkg-config imagemagick xvfb dbus-x11 libgtk-3-0 libnss3 libgbm1 libasound2t64
           fi
@@ -1334,7 +1344,16 @@ jobs:
         if: inputs.runner_backend != 'self-hosted'
       - name: Install closure packaging tools
         if: inputs.runner_backend != 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y zstd
+        run: |
+          set -euo pipefail
+          if [[ '${{ inputs.runner_backend }}' == boat ]]; then
+            # The pinned product source can predate the workflow's APT helper.
+            apt_helper="$GITHUB_WORKFLOW_SHA:scripts/morrowbyte/install-ubuntu-ci-deps.sh"
+            git cat-file -e "$apt_helper" || git fetch --no-tags origin "$GITHUB_WORKFLOW_SHA"
+            git show "$apt_helper" | bash -s -- zstd
+          else
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
       - name: Verify updater against a real Nix Store fixture
         run: env -u NIX_REMOTE python3 packaging/nixos/test-updater.py
       - uses: actions/download-artifact@v4
@@ -2334,16 +2353,19 @@ jobs:
 
       - uses: cachix/install-nix-action@3c6342b75005b9cc7c7d4069c3e9179247c89012 # v31
         if: inputs.runner_backend != 'self-hosted'
-      - name: Install closure verification tools
-        if: inputs.runner_backend != 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y jq zstd
-      - name: Load closure verifier from immutable workflow source
+      - name: Prepare closure verification tools from immutable workflow source
         env:
           CONTROL_SHA: ${{ github.workflow_sha }}
+          RUNNER_BACKEND: ${{ inputs.runner_backend }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$CONTROL_SHA"
           git show "$CONTROL_SHA:scripts/morrowbyte/verify-nixos-closure.sh" > "$RUNNER_TEMP/verify-nixos-closure.sh"
+          if [[ "$RUNNER_BACKEND" == boat ]]; then
+            git show "$CONTROL_SHA:scripts/morrowbyte/install-ubuntu-ci-deps.sh" | bash -s -- jq zstd
+          elif [[ "$RUNNER_BACKEND" != self-hosted ]]; then
+            sudo apt-get update && sudo apt-get install -y jq zstd
+          fi
 
       - name: Check isolated publisher capacity for export spool and closure
         env:
@@ -2747,16 +2769,19 @@ jobs:
 
       - uses: cachix/install-nix-action@3c6342b75005b9cc7c7d4069c3e9179247c89012 # v31
         if: inputs.runner_backend != 'self-hosted'
-      - name: Install closure verification tools
-        if: inputs.runner_backend != 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y jq zstd
-      - name: Load closure verifier from immutable workflow source
+      - name: Prepare closure verification tools from immutable workflow source
         env:
           CONTROL_SHA: ${{ github.workflow_sha }}
+          RUNNER_BACKEND: ${{ inputs.runner_backend }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$CONTROL_SHA"
           git show "$CONTROL_SHA:scripts/morrowbyte/verify-nixos-closure.sh" > "$RUNNER_TEMP/verify-nixos-closure.sh"
+          if [[ "$RUNNER_BACKEND" == boat ]]; then
+            git show "$CONTROL_SHA:scripts/morrowbyte/install-ubuntu-ci-deps.sh" | bash -s -- jq zstd
+          elif [[ "$RUNNER_BACKEND" != self-hosted ]]; then
+            sudo apt-get update && sudo apt-get install -y jq zstd
+          fi
 
       - name: Recheck unchanged promotion payload and proof receipt
         if: inputs.promote_release114_run_id != ''
