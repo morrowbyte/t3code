@@ -46,13 +46,17 @@ export const validOrigin = (raw: string) => {
       url.origin === raw &&
       !url.username &&
       !url.password &&
-      (url.protocol === "https:" ||
-        (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+      (url.protocol === "https:" || url.protocol === "http:")
     );
   } catch {
     return false;
   }
 };
+export function needsAutofillHttpConfirmation(origin: string) {
+  if (!validOrigin(origin)) return false;
+  const url = new URL(origin);
+  return url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}
 const validBinding = (value: unknown): value is LinkedLogin => {
   if (typeof value !== "object" || value === null) return false;
   const entry = value as Record<string, unknown>;
@@ -199,11 +203,17 @@ export function makeAutofill(provider: ProtonPassProvider, store: BindingStore) 
         busy = false;
       }
     },
-    async fill(target: AutofillTarget, reference: ProtonLoginReference) {
+    async fill(
+      target: AutofillTarget,
+      reference: ProtonLoginReference,
+      confirmedHttpOrigin?: string,
+    ) {
       if (busy) throw new AutofillUnavailable();
       busy = true;
       try {
         check(target);
+        if (needsAutofillHttpConfirmation(target.origin) && confirmedHttpOrigin !== target.origin)
+          throw new AutofillUnavailable();
         const linked = (await store.read()).some(
           (entry) =>
             entry.partition === target.partition &&

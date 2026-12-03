@@ -1,6 +1,7 @@
 import * as NodeChildProcessSpawner from "@effect/platform-node/NodeChildProcessSpawner";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
+import { satisfiesSemverRange } from "@t3tools/shared/semver";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -21,7 +22,7 @@ export class ProtonPassUnavailable extends Schema.TaggedError<ProtonPassUnavaila
       state,
       message:
         state === "missing" || state === "unsupported"
-          ? "Proton Pass CLI is missing or unsupported. This integration requires CLI 2.4.2 installed on this desktop."
+          ? "Proton Pass CLI is missing or unsupported. Install a stable Proton Pass CLI 2.x release from 2.4.2 onward on this desktop."
           : state === "locked" || state === "signed-out"
             ? `Proton Pass CLI is ${state}. Unlock or sign in to the CLI explicitly; the desktop app uses a separate session.`
             : "Proton Pass CLI is unavailable. Check its local installation and CLI session, then try again.",
@@ -138,7 +139,9 @@ const field = (raw: string) => (raw.endsWith("\n") ? raw.slice(0, -1) : raw);
 
 export function makeProtonPassProvider(run: RunProtonPass = runProtonPass): ProtonPassProvider {
   const ready = async () => {
-    if (!/^Proton Pass CLI 2\.4\.2\b/.test(await run(["--version"])))
+    const banner = (await run(["--version"])).trim();
+    const version = /^Proton Pass CLI (\d+\.\d+\.\d+)(?: \([^\r\n]*\))?$/.exec(banner)?.[1];
+    if (!version || !satisfiesSemverRange(version, "^2.4.2"))
       throw ProtonPassUnavailable.new("unsupported");
   };
   return {

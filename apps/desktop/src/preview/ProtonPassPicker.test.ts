@@ -1,0 +1,178 @@
+import { expect, it, vi } from "vite-plus/test";
+import * as NodeVM from "node:vm";
+import { makeProtonPassPicker, restoreAutofillWebviewFocus } from "./ProtonPassPicker.ts";
+import { makeAutofill, type AutofillTarget, type LinkedLogin } from "./ProtonPassAutofill.ts";
+import { ProtonPassUnavailable } from "./ProtonPassCli.ts";
+import type { PickerData, PickerSelection } from "./ProtonPassPicker.ts";
+
+const login = { shareId: "work", itemId: "switch", title: "Switch East" };
+const setup = (origin: string, linked = false) => {
+  const order: string[] = [];
+  let entries: readonly LinkedLogin[] = linked
+    ? [{ ...login, origin, partition: "persist:p" }]
+    : [];
+  const provider = {
+    vaults: vi.fn(async () => [
+      { shareId: "personal", title: "Personal" },
+      { shareId: "work", title: "Infrastructure" },
+    ]),
+    logins: vi.fn(async (vault: string) => (vault === "work" ? [login] : [])),
+    credentials: vi.fn(async () => {
+      order.push("read");
+      return { username: "test-user", password: "test-password" };
+    }),
+  };
+  const target: AutofillTarget = {
+    origin,
+    partition: "persist:p",
+    privateEntry: true,
+    current: () => true,
+    holdPrivate: () => () => {},
+    assertPrivate: () => {},
+    enterPrivate: async () => {
+      order.push("private");
+    },
+    fill: async () => {
+      order.push("fill");
+    },
+    clearAndResume: vi.fn(async () => {}),
+  };
+  const service = makeAutofill(provider, {
+    read: async () => entries,
+    write: async (value) => {
+      entries = value;
+      order.push("write");
+    },
+  });
+  const ui = {
+    choose: vi.fn(
+      async (
+        _target: AutofillTarget,
+        data: Promise<PickerData>,
+      ): Promise<PickerSelection | undefined> => {
+        expect((await data).items).toEqual([
+          { title: login.title, vault: "Infrastructure", linked },
+        ]);
+        expect(provider.credentials).not.toHaveBeenCalled();
+        return { action: "fill", index: 0 };
+      },
+    ),
+    confirmHttp: vi.fn(async (_origin: string) => {
+      order.push("confirm");
+      return true;
+    }),
+    notice: vi.fn(async (_message: string) => {}),
+    restoreFocus: vi.fn(async () => {}),
+  };
+  return { order, provider, target, service, ui, open: makeProtonPassPicker(provider, service) };
+};
+it.each([false, true])(
+  "confirms the exact HTTP origin before reading or linking (already linked: %s)",
+  async (linked) => {
+    const { open, target, ui, order } = setup("http://switch.test:8080", linked);
+    await open(target, ui);
+    expect(ui.confirmHttp).toHaveBeenCalledWith(target.origin);
+    expect(order).toEqual(
+      linked
+        ? ["confirm", "private", "read", "fill"]
+        : ["confirm", "private", "write", "private", "read", "fill"],
+    );
+  },
+);
+it("cancelling the HTTP confirmation leaves fields, links and sharing alone", async () => {
+  const { open, target, ui, provider, service, order } = setup("http://switch.test");
+  ui.confirmHttp.mockResolvedValueOnce(false);
+  await open(target, ui);
+  expect(provider.credentials).not.toHaveBeenCalled();
+  expect(await service.linked(target)).toEqual([]);
+  expect(target.clearAndResume).not.toHaveBeenCalled();
+  expect(order).toEqual([]);
+});
+it("does not fill if the tab navigates while the picker is open", async () => {
+  const { open, target, ui, provider } = setup("https://switch.test", true);
+  let current = true;
+  target.current = () => current;
+  ui.choose.mockImplementationOnce(async (_target, data) => {
+    await data;
+    current = false;
+    return { action: "fill", index: 0 };
+  });
+  await open(target, ui);
+  expect(provider.credentials).not.toHaveBeenCalled();
+  expect(ui.notice).toHaveBeenCalledOnce();
+});
+it("browses across vaults without resolving a password, even if a vault is locked", async () => {
+  const { open, target, ui, provider } = setup("https://switch.test");
+  provider.logins.mockRejectedValueOnce(ProtonPassUnavailable.new("locked"));
+  ui.choose.mockImplementationOnce(async (_target, data) => {
+    expect(await data).toEqual({
+      items: [{ title: login.title, vault: "Infrastructure", linked: false }],
+      message: "Some vaults could not be loaded.",
+    });
+    return;
+  });
+  await open(target, ui);
+  expect(provider.credentials).not.toHaveBeenCalled();
+  expect(ui.confirmHttp).not.toHaveBeenCalled();
+});
+it("removes the Crew link without deleting, filling or resuming", async () => {
+  const { open, target, ui, provider, service } = setup("https://switch.test", true);
+  ui.choose.mockImplementationOnce(async (_target, data) => {
+    await data;
+    return { action: "remove", index: 0 };
+  });
+  await open(target, ui);
+  expect(await service.linked(target)).toEqual([]);
+  expect(provider.credentials).not.toHaveBeenCalled();
+  expect(target.clearAndResume).not.toHaveBeenCalled();
+});
+it("keeps clear and resume reachable independently of a locked vault", async () => {
+  const { open, target, ui, provider } = setup("http://switch.test");
+  provider.vaults.mockRejectedValueOnce(ProtonPassUnavailable.new("locked"));
+  ui.choose.mockResolvedValueOnce({ action: "resume" });
+  await open(target, ui);
+  expect(target.clearAndResume).toHaveBeenCalledOnce();
+  expect(provider.credentials).not.toHaveBeenCalled();
+  expect(ui.confirmHttp).not.toHaveBeenCalled();
+});
+it("focuses only the exact owned host webview and rejects missing document focus", async () => {
+  const document = {
+    activeElement: null as unknown,
+    hasFocus: () => true,
+    visibilityState: "visible",
+    querySelectorAll: (_selector: string) => [other, selected],
+  };
+  const selected = {
+    isConnected: true,
+    ownerDocument: document,
+    getWebContentsId: () => 42,
+    focus: () => {
+      document.activeElement = selected;
+    },
+  };
+  const other = { ...selected, getWebContentsId: () => 43, focus: vi.fn() };
+  const host = {
+    executeJavaScript: async (code: string) => NodeVM.runInNewContext(code, { document }),
+  };
+  const owner = {
+    isDestroyed: () => false,
+    isFocused: () => true,
+    webContents: host,
+  } as unknown as Electron.BrowserWindow;
+  const contents = {
+    id: 42,
+    isDestroyed: () => false,
+    isFocused: () => true,
+    hostWebContents: host,
+    focus: vi.fn(),
+  };
+  await restoreAutofillWebviewFocus(owner, contents as unknown as Electron.WebContents);
+  expect(document.activeElement).toBe(selected);
+  expect(other.focus).not.toHaveBeenCalled();
+  expect(contents.focus).toHaveBeenCalledOnce();
+  document.hasFocus = () => false;
+  await expect(
+    restoreAutofillWebviewFocus(owner, contents as unknown as Electron.WebContents),
+  ).rejects.toThrow();
+  expect(contents.focus).toHaveBeenCalledOnce();
+});

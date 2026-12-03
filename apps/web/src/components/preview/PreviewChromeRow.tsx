@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Camera,
   ExternalLink,
+  KeyRound,
   MousePointerClick,
   PictureInPicture2,
 } from "lucide-react";
@@ -34,6 +35,7 @@ interface Props {
   onRefresh: () => void;
   onStopLoading: () => void;
   onSubmit: (url: string) => void;
+  onOpenProtonPass?: (() => void) | undefined;
   onOpenInBrowser?: (() => void) | undefined;
   onCapture?: ((record: boolean) => void) | undefined;
   captureDisabled?: boolean | undefined;
@@ -65,6 +67,7 @@ export function PreviewChromeRow({
   onStopLoading,
   onSubmit,
   onOpenInBrowser,
+  onOpenProtonPass,
   onCapture,
   captureDisabled,
   recording,
@@ -219,6 +222,26 @@ export function PreviewChromeRow({
             </InputGroupAddon>
           ) : null}
         </InputGroup>
+
+        {onOpenProtonPass ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="Open Proton Pass"
+                  type="button"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={onOpenProtonPass}
+                />
+              }
+            >
+              <KeyRound />
+            </TooltipTrigger>
+            <TooltipPopup>Proton Pass</TooltipPopup>
+          </Tooltip>
+        ) : null}
 
         {onPickElement ? (
           <Tooltip>

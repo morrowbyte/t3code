@@ -1605,6 +1605,7 @@ export const DesktopPreviewPickElementInputSchema = Schema.Struct({
 });
 
 export interface DesktopPreviewBridge {
+  openProtonPass?: (tabId: string) => Promise<boolean>;
   getHostedEnvironmentIds: () => Promise<ReadonlyArray<string>>;
   onHostedEnvironmentsChange: (listener: (ids: ReadonlyArray<string>) => void) => () => void;
   setForwardedShortcuts: (shortcuts: ReadonlyArray<PreviewForwardedShortcut>) => Promise<void>;

@@ -166,3 +166,5 @@ export const MAIN_RENDERER_DIAGNOSTICS_INVALIDATE_CHANNEL =
 export const RESPOND_TO_PRIVILEGED_DECISION_CHANNEL = "desktop:respond-to-privileged-decision";
 
 export const RESTART_AUDIO_SERVICE_CHANNEL = "desktop:restart-audio-service";
+
+export const PREVIEW_PROTON_PASS_CHANNEL = "desktop:preview-proton-pass";

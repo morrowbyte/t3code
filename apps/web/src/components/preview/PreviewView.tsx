@@ -257,6 +257,7 @@ export function PreviewView({
     );
   }, [serverToolbarShown]);
   const [serverControlledTabId, setServerControlledTabId] = useState<string | null>(null);
+  const openProtonPass = previewBridge?.openProtonPass;
   const serverInputDisabled = serverControlsTab && serverControlledTabId !== runtimeTabId;
   const [serverFrameTabId, setServerFrameTabId] = useState<string | null>(null);
   // A desktop page that mounted before its tab went headless leaves its stale state here.
@@ -1122,6 +1123,27 @@ export function PreviewView({
         onRefresh={handleRefresh}
         onStopLoading={handleStopLoading}
         onSubmit={(next) => void handleSubmitUrl(next)}
+        onOpenProtonPass={
+          openProtonPass &&
+          runtimeTabId &&
+          !isServerTab &&
+          (localOffscreenTab || desktopOverlay?.hasWebContents) &&
+          !serverInputDisabled &&
+          !isUnreachable
+            ? () => {
+                const unavailable = () =>
+                  toastManager.add({
+                    type: "error",
+                    title: "Proton Pass is unavailable in this tab",
+                    description:
+                      "Use a local browser profile, close DevTools and focus the login page.",
+                  });
+                void openProtonPass(runtimeTabId).then((opened) => {
+                  if (!opened) unavailable();
+                }, unavailable);
+              }
+            : undefined
+        }
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
         onCapture={previewBridge && tabId && !isServerTab ? handleCapture : undefined}
         captureDisabled={!desktopOverlay || isUnreachable}
