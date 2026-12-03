@@ -584,22 +584,25 @@ const isPreviewInputSignal = (value: unknown): value is PreviewInputSignal => {
 
 // Dedicated isolated world: 1001 is favicon capture, 1002 is context-menu images.
 export const PROTON_PASS_AUTOFILL_WORLD_ID = 1003;
-const autofillLivePair = `() => {
-  const fields = globalThis.__morrowbyteProtonFields;
+const autofillLiveFields = `(fields = globalThis.__morrowbyteProtonFields) => {
   const { username, password } = fields ?? {};
-  const form = username?.form;
-  return username instanceof HTMLInputElement && password instanceof HTMLInputElement &&
-    username !== password && username.isConnected && password.isConnected &&
-    username.ownerDocument === document && password.ownerDocument === document &&
-    form && form.isConnected && form.ownerDocument === document && password.form === form &&
-    form.contains(username) && form.contains(password);
+  const form = password?.form;
+  const inForm = (field) => field instanceof HTMLInputElement && field.isConnected &&
+    field.ownerDocument === document && field.form === form && form.contains(field);
+  return form && form.isConnected && form.ownerDocument === document && inForm(password) &&
+    (username === null || (username !== password && inForm(username)));
 }`;
-const autofillWritablePair = `() => {
-  if (!(${autofillLivePair})() || !document.hasFocus() || document.visibilityState !== 'visible') return false;
+const autofillWritableFields = `(fields = globalThis.__morrowbyteProtonFields) => {
+  if (!(${autofillLiveFields})(fields) || !document.hasFocus() || document.visibilityState !== 'visible') return false;
+  const { username, password } = fields;
+  const writable = (field) => !field.disabled && !field.readOnly && field.getClientRects().length > 0;
+  return (username === null || (writable(username) && ['text', 'email'].includes(username.type))) &&
+    writable(password) && password.type === 'password' && password.autocomplete !== 'new-password';
+}`;
+const autofillEmptyFields = `() => {
+  if (!(${autofillLiveFields})()) return false;
   const { username, password } = globalThis.__morrowbyteProtonFields;
-  return !username.disabled && !username.readOnly && !password.disabled && !password.readOnly &&
-    ['text', 'email'].includes(username.type) && password.type === 'password' &&
-    password.autocomplete !== 'new-password' && username.getClientRects().length > 0 && password.getClientRects().length > 0;
+  return (username === null || username.value === '') && password.value === '';
 }`;
 export const protonPassAutofillScripts = {
   prepare: `(() => {
@@ -607,62 +610,58 @@ export const protonPassAutofillScripts = {
     const active = document.activeElement;
     if (!(active instanceof HTMLInputElement) || !active.form) return false;
     const form = active.form;
-    const passwords = [...form.querySelectorAll('input[type="password"]')].filter(input => !input.disabled && input.autocomplete !== 'new-password' && input.getClientRects().length);
-    let users = [...form.querySelectorAll('input[autocomplete="username"],input[autocomplete="email"],input[type="email"]')].filter(input => !input.disabled && input.getClientRects().length);
-    if (!users.length) users = [...form.querySelectorAll('input[type="text"],input:not([type])')].filter(input => !input.disabled && input.getClientRects().length);
-    if (passwords.length !== 1 || users.length !== 1 || ![passwords[0], users[0]].includes(active)) return false;
+    const passwords = [...form.querySelectorAll('input[type="password"]')];
+    let users = [...form.querySelectorAll('input[autocomplete="username"],input[autocomplete="email"],input[type="email"]')].filter(input => input.getClientRects().length);
+    if (!users.length) users = [...form.querySelectorAll('input[type="text"],input:not([type])')].filter(input => input.getClientRects().length);
+    if (passwords.length !== 1 || users.length > 1 || ![passwords[0], users[0]].includes(active)) return false;
+    const username = users[0] ?? null;
+    const password = passwords[0];
     const previous = globalThis.__morrowbyteProtonFields;
-    if (previous && (previous.username !== users[0] || previous.password !== passwords[0])) {
-      if (!previous.cleared || !previous.username.isConnected || !previous.password.isConnected ||
-        previous.username.ownerDocument !== document || previous.password.ownerDocument !== document ||
-        previous.username.value !== '' || previous.password.value !== '') return false;
+    if (previous && (previous.username !== username || previous.password !== password)) {
+      if (!previous.cleared || !(${autofillEmptyFields})()) return false;
     }
-    globalThis.__morrowbyteProtonFields = { username: users[0], password: passwords[0], cleared: false };
-    return (${autofillWritablePair})();
+    const fields = { username, password, cleared: false };
+    if (!(${autofillWritableFields})(fields)) return false;
+    globalThis.__morrowbyteProtonFields = fields;
+    return username === null ? 'password-only' : true;
   })()`,
-  focusUsername: `(() => { if (!(${autofillWritablePair})()) return false; const field = globalThis.__morrowbyteProtonFields.username; field.focus(); field.select(); return (${autofillWritablePair})() && document.activeElement === field; })()`,
-  focusPassword: `(() => { if (!(${autofillWritablePair})()) return false; const field = globalThis.__morrowbyteProtonFields.password; field.focus(); field.select(); return (${autofillWritablePair})() && document.activeElement === field; })()`,
+  focusUsername: `(() => { if (!(${autofillWritableFields})()) return false; const field = globalThis.__morrowbyteProtonFields.username; if (!field) return false; field.focus(); field.select(); return (${autofillWritableFields})() && document.activeElement === field; })()`,
+  focusPassword: `(() => { if (!(${autofillWritableFields})()) return false; const field = globalThis.__morrowbyteProtonFields.password; field.focus(); field.select(); return (${autofillWritableFields})() && document.activeElement === field; })()`,
   ready: `(() => {
-    if (!(${autofillWritablePair})()) return false;
+    if (!(${autofillWritableFields})()) return false;
     const { username, password } = globalThis.__morrowbyteProtonFields;
     return document.activeElement === username || document.activeElement === password;
   })()`,
   // This result stays in the native private continuation, never in a relay, log or artifact.
   readFilled: `(() => {
-    if (!(${autofillWritablePair})()) return false;
+    if (!(${autofillWritableFields})()) return false;
     const { username, password } = globalThis.__morrowbyteProtonFields;
     if (document.activeElement !== password) return false;
-    return [username.value, password.value];
+    return [username?.value ?? null, password.value];
   })()`,
   clear: `(() => {
     const fields = globalThis.__morrowbyteProtonFields;
     if (fields) {
       fields.cleared = false;
-      const livePair = ${autofillLivePair};
-      if (!livePair()) return false;
+      const liveFields = ${autofillLiveFields};
+      if (!liveFields()) return false;
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
       for (const field of [fields.username, fields.password]) {
-        if (!livePair()) return false;
+        if (!liveFields()) return false;
+        if (field === null) continue;
         setter.call(field, '');
         field.dispatchEvent(new Event('input', { bubbles: true }));
         field.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      if (!livePair() || fields.username.value !== '' || fields.password.value !== '') return false;
+      return (${autofillEmptyFields})();
     }
     return true;
   })()`,
   verifyClear: `(() => {
     const fields = globalThis.__morrowbyteProtonFields;
     if (!fields) return true;
-    const { username, password } = fields;
-    const form = username?.form;
     fields.cleared = false;
-    if (!(username instanceof HTMLInputElement) || !(password instanceof HTMLInputElement) ||
-      username === password || !username.isConnected || !password.isConnected ||
-      username.ownerDocument !== document || password.ownerDocument !== document ||
-      !form || !form.isConnected || form.ownerDocument !== document || password.form !== form ||
-      !form.contains(username) || !form.contains(password) ||
-      username.value !== '' || password.value !== '') return false;
+    if (!(${autofillEmptyFields})()) return false;
     // Keep references even across the native continuation. Only the next prepare may replace them.
     fields.cleared = true;
     return true;
@@ -4406,6 +4405,24 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
 
   yield* Effect.addFinalizer(() => destroy().pipe(Effect.ignore));
 
+  const getAutofillContents = Effect.fn("PreviewManager.getAutofillContents")(function* (
+    tabId: string,
+    senderId: number,
+  ) {
+    const owner = yield* requireMainSender(senderId);
+    if (!owner.isFocused()) return undefined;
+    const tab = (yield* SynchronizedRef.get(tabsRef)).get(tabId);
+    if (!tab || tab.webContentsId === null) return undefined;
+    const contents = webContents.fromId(tab.webContentsId);
+    if (!contents || contents.isDestroyed()) return undefined;
+    if (ownedOffscreenContents.has(contents)) {
+      const host = hostedContents.get(tabId);
+      if (host?.owner !== owner || host.webContents !== contents || !host.presentedFrame())
+        return undefined;
+    } else if (contents.hostWebContents !== owner.webContents) return undefined;
+    return contents;
+  });
+
   const getAutofillTarget = Effect.fn("PreviewManager.getAutofillTarget")(function* (
     wc: Electron.WebContents,
     frame: Electron.WebFrameMain | null,
@@ -4472,6 +4489,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     };
     const execute = (code: string) =>
       wc.executeJavaScriptInIsolatedWorld(PROTON_PASS_AUTOFILL_WORLD_ID, [{ code }]);
+    let passwordOnly = false;
     const target: AutofillTarget = {
       origin,
       partition: `persist:${partition}`,
@@ -4512,8 +4530,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           assertPrivate();
           if (afterGrantCaptures.has(tab.tabId) || (sensitiveOperations.get(wc) ?? 0) !== 0)
             throw new AutofillUnavailable();
-          if ((await execute(protonPassAutofillScripts.prepare)) !== true)
-            throw new AutofillUnavailable();
+          const prepared = await execute(protonPassAutofillScripts.prepare);
+          if (prepared !== true && prepared !== "password-only") throw new AutofillUnavailable();
+          passwordOnly = prepared === "password-only";
           assertPrivate();
         } finally {
           trackedDocument.pending -= 1;
@@ -4533,10 +4552,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         assertPrivate();
         trackedDocument.pending += 1;
         try {
-          for (const [code, value] of [
+          const fields = [
             [protonPassAutofillScripts.focusUsername, username],
             [protonPassAutofillScripts.focusPassword, password],
-          ] as const) {
+          ] as const;
+          for (const [code, value] of passwordOnly ? fields.slice(1) : fields) {
             assertPrivate();
             const focused = await execute(code);
             assertPrivate();
@@ -4547,7 +4567,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           }
           const filled: unknown = await execute(protonPassAutofillScripts.readFilled);
           assertPrivate();
-          if (!Array.isArray(filled) || filled[0] !== username || filled[1] !== password)
+          if (
+            !Array.isArray(filled) ||
+            filled[0] !== (passwordOnly ? null : username) ||
+            filled[1] !== password
+          )
             throw new AutofillUnavailable();
         } finally {
           trackedDocument.pending -= 1;
@@ -4606,6 +4630,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     focusSurface,
     restoreSurfaceFocus,
     sendSurfaceInput,
+    getAutofillContents,
     getAutofillTarget,
     captureScreenshot: (tabId: string) => protectedTabOperation(tabId, captureScreenshot(tabId)),
     closeTab,
@@ -4825,6 +4850,10 @@ export type PreviewManagerError = typeof PreviewManagerError.Type;
 export class PreviewManager extends Context.Service<
   PreviewManager,
   {
+    readonly getAutofillContents: (
+      tabId: string,
+      senderId: number,
+    ) => Effect.Effect<Electron.WebContents | undefined, PreviewManagerError>;
     readonly getAutofillTarget: (
       wc: Electron.WebContents,
       frame: Electron.WebFrameMain | null,
@@ -5033,6 +5062,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   );
 
   return PreviewManager.of({
+    getAutofillContents: operations.getAutofillContents,
     getAutofillTarget: operations.getAutofillTarget,
     ensureOffscreenHost: operations.ensureOffscreenHost,
     presentSurface: operations.presentSurface,

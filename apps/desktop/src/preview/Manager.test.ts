@@ -42,6 +42,7 @@ import { createOffscreenHost } from "./OffscreenHost.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 import { makeProtonPassProvider } from "./ProtonPassCli.ts";
 import { makeAutofill } from "./ProtonPassAutofill.ts";
+import { makeProtonPassPicker, type PickerData, type PickerSelection } from "./ProtonPassPicker.ts";
 
 const tryAutofill = <A>(operation: () => PromiseLike<A>) =>
   Effect.tryPromise({
@@ -3841,6 +3842,91 @@ describe("PreviewManager", () => {
       ),
   );
 
+  effectIt.effect(
+    "confirms a password-only HTTP fill before reading credentials and clears it before resume",
+    () =>
+      withAutofillManager((manager, authorityReady) =>
+        Effect.gen(function* () {
+          const { document, a, run } = makeAutofillDomFixture({ passwordOnly: true });
+          document.activeElement = a.password;
+          const origin = "http://switch.test:8080";
+          const preview = makeFaviconWebContents({ url: origin + "/login" });
+          const frame = { origin, isDestroyed: () => false } as Electron.WebFrameMain;
+          const inserted = vi.fn(async (value: string) => {
+            if (document.activeElement) document.activeElement.value = value;
+          });
+          const wc = Object.assign(preview.webContents as unknown as Electron.WebContents, {
+            mainFrame: frame,
+            isFocused: () => true,
+            session: { getStoragePath: () => "/synthetic/profile-a" },
+            executeJavaScriptInIsolatedWorld: async (
+              _world: number,
+              scripts: readonly { code: string }[],
+            ) => run(scripts[0]!.code),
+            insertText: inserted,
+          });
+          fromId.mockReturnValue(wc);
+          yield* manager.createTab("private_tab", {
+            serverTab: { threadId: "unit-thread", tabId: "unit-tab" },
+          });
+          yield* manager.registerWebview("private_tab", 42);
+          yield* Deferred.await(authorityReady);
+          const target = yield* manager.getAutofillTarget(wc, frame);
+          if (!target) throw new Error("Missing target");
+          const reference = { shareId: "fake-vault", itemId: "fake-item", title: "Switch" };
+          const cli = vi.fn(async (args: readonly string[]) => {
+            await target.assertPrivate();
+            if (args[0] === "--version") return "Proton Pass CLI 2.4.2";
+            return args.at(-1) === "username" ? "fake-user\n" : "fake-password\n";
+          });
+          const provider = {
+            ...makeProtonPassProvider(cli),
+            vaults: async () => [{ shareId: reference.shareId, title: "Test vault" }],
+            logins: async () => [reference],
+          };
+          const service = makeAutofill(provider, {
+            read: async () => [
+              { ...reference, origin: target.origin, partition: target.partition },
+            ],
+            write: async () => {},
+          });
+          const open = makeProtonPassPicker(provider, service);
+          const confirmHttp = vi.fn(async (_origin: string) => false);
+          const ui = {
+            choose: async (
+              _target: unknown,
+              data: Promise<PickerData>,
+            ): Promise<PickerSelection> => {
+              expect((await data).items).toHaveLength(1);
+              return { action: "fill", index: 0 };
+            },
+            confirmHttp,
+            notice: vi.fn(async () => {}),
+            restoreFocus: async () => {},
+          };
+          yield* Effect.promise(() => open(target, ui));
+          expect(confirmHttp).toHaveBeenCalledWith(origin);
+          expect(cli).not.toHaveBeenCalled();
+          expect(inserted).not.toHaveBeenCalled();
+          expect(a.password.value).toBe("");
+
+          confirmHttp.mockResolvedValueOnce(true);
+          yield* Effect.promise(() => open(target, ui));
+          expect(ui.notice).not.toHaveBeenCalled();
+          expect(inserted.mock.calls).toEqual([["fake-password"]]);
+          expect(a.password.value).toBe("fake-password");
+          expect((yield* manager.getAutofillTarget(wc, frame))?.privateEntry).toBe(true);
+          expect(Exit.isFailure(yield* Effect.exit(manager.captureScreenshot("private_tab")))).toBe(
+            true,
+          );
+
+          yield* Effect.promise(() => target.clearAndResume());
+          expect(a.password.value).toBe("");
+          expect((yield* manager.getAutofillTarget(wc, frame))?.privateEntry).toBe(false);
+        }),
+      ),
+  );
+
   effectIt.effect("captures a PNG screenshot into browser artifacts", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -5827,7 +5913,7 @@ describe("PreviewManager", () => {
   );
 });
 
-function makeAutofillDomFixture() {
+function makeAutofillDomFixture({ passwordOnly = false } = {}) {
   const document: { activeElement?: FakeInput; hasFocus: () => boolean; visibilityState: string } =
     {
       hasFocus: () => true,
@@ -5884,10 +5970,16 @@ function makeAutofillDomFixture() {
     };
     const username = new FakeInput("text", owner);
     const password = new FakeInput("password", owner);
-    fields.push(username, password);
+    if (!passwordOnly) fields.push(username);
+    fields.push(password);
     return {
       username,
       password,
+      addPassword() {
+        const extra = new FakeInput("password", owner);
+        fields.push(extra);
+        return extra;
+      },
       replacePassword() {
         const replacement = new FakeInput(password.type, owner);
         replacement.value = password.value;
@@ -5921,4 +6013,15 @@ it("refuses a different form until isolated bookkeeping clears the original reve
   expect(a.username.value).toBe("");
   expect(a.password.value).toBe("");
   expect(run(PreviewManager.protonPassAutofillScripts.prepare)).toBe(true);
+});
+
+it("refuses a password-only form for new or multiple password fields", () => {
+  const { document, a, run } = makeAutofillDomFixture({ passwordOnly: true });
+  document.activeElement = a.password;
+  a.password.autocomplete = "new-password";
+  expect(run(PreviewManager.protonPassAutofillScripts.prepare)).toBe(false);
+
+  a.password.autocomplete = "current-password";
+  a.addPassword().autocomplete = "new-password";
+  expect(run(PreviewManager.protonPassAutofillScripts.prepare)).toBe(false);
 });

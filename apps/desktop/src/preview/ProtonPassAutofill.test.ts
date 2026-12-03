@@ -61,6 +61,18 @@ it("fills only a linked login after the private gate and leaves sharing private"
   expect(target.fill).toHaveBeenCalledWith("fake-user", "fake-password");
   expect(target.clearAndResume).not.toHaveBeenCalled();
 });
+it("rejects a missing or different HTTP acknowledgement at the credential boundary", async () => {
+  const { target, provider, service } = fixture();
+  const http = { ...target, origin: "http://switch.test:8080" };
+  await service.link(http, async () => login);
+  // oxlint-disable-next-line unicorn/no-array-fill-with-reference-type -- Calls the autofill service, not Array.fill.
+  const fill = (confirmed?: string) => service.fill(http, login, confirmed);
+  await expect(fill()).rejects.toThrow();
+  await expect(fill("http://other.test:8080")).rejects.toThrow();
+  expect(provider.credentials).not.toHaveBeenCalled();
+  await fill(http.origin);
+  expect(provider.credentials).toHaveBeenCalledOnce();
+});
 it("never resolves a secret if privacy admission is refused by an in-flight capture", async () => {
   const { target, provider, service } = fixture();
   target.enterPrivate = vi.fn(async () => {
