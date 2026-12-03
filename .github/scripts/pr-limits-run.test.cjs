@@ -31,19 +31,27 @@ test("dry-run sweep reads paginated PRs and never sends a write", async () => {
     assert.match(query, /^\s*query /);
     requests.push(variables.cursor);
     const first = variables.cursor === null;
-    const nodes = first ? [] : [{
-      number: 123,
-      baseRefName: "main",
-      mergeable: "CONFLICTING",
-      updatedAt: new Date().toISOString(),
-      author: { login: "fixture-non-exempt-user" },
-      labels: { nodes: [{ name: "vouch:unvouched" }] },
-    }];
+    const nodes = first
+      ? []
+      : [
+          {
+            number: 123,
+            baseRefName: "main",
+            mergeable: "CONFLICTING",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            author: { login: "fixture-non-exempt-user" },
+            labels: { nodes: [{ name: "vouch:unvouched" }] },
+          },
+        ];
     return Response.json({
-      data: { repository: { pullRequests: {
-        nodes,
-        pageInfo: { hasNextPage: first, endCursor: first ? "next-page" : null },
-      } } },
+      data: {
+        repository: {
+          pullRequests: {
+            nodes,
+            pageInfo: { hasNextPage: first, endCursor: first ? "next-page" : null },
+          },
+        },
+      },
     });
   });
   const messages = [];
@@ -53,19 +61,31 @@ test("dry-run sweep reads paginated PRs and never sends a write", async () => {
   });
   assert.deepEqual(requests, [null, "next-page"]);
   assert(messages.includes("#123 request-rebase (dry run)"));
-  await assert.rejects(github.rest.issues.createComment({ issue_number: 123, body: "fake" }), /Write refused/);
+  await assert.rejects(
+    github.rest.issues.createComment({ issue_number: 123, body: "fake" }),
+    /Write refused/,
+  );
   await assert.rejects(github.graphql("mutation { example }", {}), /Expected a GraphQL query/);
 });
 
 test("read failures retain HTTP status and permission lookup keeps the expected shape", async () => {
   const github = githubClient("fake-runner-token", repo, true, async (url, options) => {
     if (url.endsWith("/graphql")) return new Response(null, { status: 502 });
-    assert.equal(url, "https://api.github.com/repos/morrowbyte/t3code/collaborators/fixture/permission");
+    assert.equal(
+      url,
+      "https://api.github.com/repos/morrowbyte/t3code/collaborators/fixture/permission",
+    );
     assert.equal(options.method, "GET");
     return Response.json({ permission: "write" });
   });
-  await assert.rejects(github.graphql("query ($q: String!) { search(query: $q) { count } }", { q: "fixture" }), { status: 502 });
-  assert.deepEqual(await github.rest.repos.getCollaboratorPermissionLevel({ username: "fixture" }), {
-    data: { permission: "write" },
-  });
+  await assert.rejects(
+    github.graphql("query ($q: String!) { search(query: $q) { count } }", { q: "fixture" }),
+    { status: 502 },
+  );
+  assert.deepEqual(
+    await github.rest.repos.getCollaboratorPermissionLevel({ username: "fixture" }),
+    {
+      data: { permission: "write" },
+    },
+  );
 });

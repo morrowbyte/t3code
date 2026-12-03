@@ -5,7 +5,9 @@ const { enforceOpenLimit, sweep } = require("./pr-limits.cjs");
 function shouldDryRun(env) {
   if (env.PR_LIMITS_ENFORCE !== "true" || !env.DEFAULT_BRANCH) return true;
   if (env.GITHUB_EVENT_NAME === "workflow_dispatch") {
-    return env.PR_LIMITS_DRY_RUN !== "false" || env.GITHUB_REF !== `refs/heads/${env.DEFAULT_BRANCH}`;
+    return (
+      env.PR_LIMITS_DRY_RUN !== "false" || env.GITHUB_REF !== `refs/heads/${env.DEFAULT_BRANCH}`
+    );
   }
   return !["schedule", "pull_request_target"].includes(env.GITHUB_EVENT_NAME);
 }
