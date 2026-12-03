@@ -37,6 +37,28 @@ export async function restoreAutofillWebviewFocus(
   contents.focus();
   if (!current() || !contents.isFocused()) throw new AutofillUnavailable();
 }
+// A modal takes focus from its guest. Track the guest's lifecycle, not its focus.
+export function watchProtonPassTarget(contents: Electron.WebContents) {
+  const lifetime = new AbortController();
+  const abort = () => lifetime.abort();
+  const navigate = (event: { isMainFrame: boolean }) => {
+    if (event.isMainFrame) abort();
+  };
+  contents.on("did-start-navigation", navigate);
+  contents.on("destroyed", abort);
+  contents.on("render-process-gone", abort);
+  contents.on("devtools-opened", abort);
+  return {
+    signal: lifetime.signal,
+    dispose() {
+      contents.off("did-start-navigation", navigate);
+      contents.off("destroyed", abort);
+      contents.off("render-process-gone", abort);
+      contents.off("devtools-opened", abort);
+    },
+  };
+}
+
 export interface PickerLogin {
   readonly title: string;
   readonly vault: string;
@@ -54,6 +76,7 @@ interface PickerUi {
     target: AutofillTarget,
     data: Promise<PickerData>,
     initial: Promise<PickerData>,
+    signal?: AbortSignal,
   ): Promise<PickerSelection | undefined>;
   confirmHttp(origin: string): Promise<boolean>;
   notice(message: string): Promise<void>;
@@ -64,10 +87,11 @@ export function makeProtonPassPicker(
   service: ReturnType<typeof makeAutofill>,
 ) {
   let open = false;
-  return async (target: AutofillTarget, ui: PickerUi) => {
-    if (open || !target.current()) return;
+  return async (target: AutofillTarget, ui: PickerUi, lifetime?: AbortSignal) => {
+    if (open || lifetime?.aborted || !target.current()) return;
     open = true;
-    let dismissed = false;
+    const listing = new AbortController();
+    const listingSignal = lifetime ? AbortSignal.any([lifetime, listing.signal]) : listing.signal;
     try {
       const entries: { reference: ProtonLoginReference; linked: boolean }[] = [];
       const initial = Promise.withResolvers<PickerData>();
@@ -91,14 +115,15 @@ export function makeProtonPassPicker(
         let message = bound ? "" : "Saved logins could not be loaded.";
         initial.resolve({ items: [...items], message, searchingVaults: true });
         try {
-          const vaults = dismissed ? [] : await provider.vaults();
+          const vaults = listingSignal.aborted ? [] : await provider.vaults(listingSignal);
           // Bound concurrent CLI processes even for accounts with many vaults.
           for (let offset = 0; offset < vaults.length; offset += 4) {
-            if (dismissed) break;
+            if (listingSignal.aborted) break;
             const batch = vaults.slice(offset, offset + 4);
             const results = await Promise.allSettled(
-              batch.map((vault) => provider.logins(vault.shareId)),
+              batch.map((vault) => provider.logins(vault.shareId, listingSignal)),
             );
+            if (listingSignal.aborted) break;
             for (const [index, result] of results.entries()) {
               if (result.status === "rejected") {
                 message ||= "Some vaults could not be loaded.";
@@ -115,9 +140,9 @@ export function makeProtonPassPicker(
         }
         return { items, message };
       })();
-      const selection = await ui.choose(target, data, initial.promise);
-      dismissed = true;
-      if (!selection) return;
+      const selection = await ui.choose(target, data, initial.promise, lifetime);
+      listing.abort();
+      if (lifetime?.aborted || !selection) return;
       if (selection.action === "resume") {
         await ui.restoreFocus();
         await service.clearAndResume(target);
@@ -134,7 +159,7 @@ export function makeProtonPassPicker(
       if (!target.current()) throw new AutofillUnavailable();
       const http = needsAutofillHttpConfirmation(target.origin);
       if (http) {
-        if (!(await ui.confirmHttp(target.origin))) return;
+        if (!(await ui.confirmHttp(target.origin)) || lifetime?.aborted) return;
         await ui.restoreFocus();
       }
       if (!entry.linked) {
@@ -143,13 +168,14 @@ export function makeProtonPassPicker(
       }
       await service.fill(target, entry.reference, http ? target.origin : undefined);
     } catch (error) {
+      if (lifetime?.aborted) return;
       await ui.notice(
         isProtonPassUnavailable(error)
           ? error.message
           : "Proton Pass couldn't fill this page. Focus a login field and try again. If sharing is paused, clear the login fields before resuming.",
       );
     } finally {
-      dismissed = true;
+      listing.abort();
       open = false;
     }
   };
@@ -163,8 +189,8 @@ export function makeNativeProtonPassPickerUi(
 ): PickerUi {
   return {
     restoreFocus,
-    async choose(target, data, initial) {
-      if (owner.isDestroyed() || !owner.isFocused()) return;
+    async choose(target, data, initial, signal) {
+      if (signal?.aborted || owner.isDestroyed() || !owner.isFocused()) return;
       const picker = new native.BrowserWindow({
         width: 478,
         height: 458,
@@ -195,6 +221,10 @@ export function makeNativeProtonPassPickerUi(
         picker.once("closed", () => resolve(undefined)),
       );
       const execute = (code: string) => contents.executeJavaScript(code);
+      const dismiss = () => {
+        if (!picker.isDestroyed()) picker.destroy();
+      };
+      signal?.addEventListener("abort", dismiss, { once: true });
       try {
         await picker.loadURL(
           `data:text/html;charset=utf-8,${encodeURIComponent(protonPassPickerHtml)}`,
@@ -220,13 +250,14 @@ export function makeNativeProtonPassPickerUi(
           closed,
           execute("globalThis.picker.promise").catch(() => undefined),
         ]);
-        if (!selected || picker.isDestroyed() || !picker.isFocused()) return;
+        if (signal?.aborted || !selected || picker.isDestroyed() || !picker.isFocused()) return;
         picker.destroy();
         if (owner.isDestroyed() || owner.isMinimized()) return;
         owner.focus();
         return selected as PickerSelection;
       } finally {
-        if (!picker.isDestroyed()) picker.destroy();
+        signal?.removeEventListener("abort", dismiss);
+        dismiss();
       }
     },
     async confirmHttp(origin) {

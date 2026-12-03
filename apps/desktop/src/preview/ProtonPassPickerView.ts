@@ -165,12 +165,12 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
       const vault = document.createElement("span");
       vault.className = "row-vault";
       vault.dir = "auto";
-      vault.textContent = [row.linked ? "Linked to this site" : "", row.vault]
+      vault.textContent = [row.linked ? "Linked in Crew" : "", row.vault]
         .filter(Boolean)
         .join(" · ");
       const action = document.createElement("span");
       action.className = "row-action";
-      action.textContent = managing ? "Remove link" : row.linked ? "Fill ↵" : "Link & fill ↵";
+      action.textContent = managing ? "Remove link" : row.linked ? "Fill ↵" : "Link here & fill ↵";
       label.append(title, vault);
       option.append(icon, label, action);
       option.addEventListener("pointermove", () => highlight(i, false));

@@ -56,6 +56,7 @@ import {
   makeNativeProtonPassPickerUi,
   makeProtonPassPicker,
   restoreAutofillWebviewFocus,
+  watchProtonPassTarget,
 } from "../preview/ProtonPassPicker.ts";
 
 const TITLEBAR_HEIGHT = 40;
@@ -706,6 +707,7 @@ export const make = Effect.gen(function* () {
       if (protonPickerBusy) return true;
       if (window.isDestroyed() || contents.isDestroyed() || !window.isFocused()) return false;
       protonPickerBusy = true;
+      const lifetime = watchProtonPassTarget(contents);
       try {
         const frame = contents.mainFrame;
         const restoreFocus = async () => {
@@ -715,7 +717,7 @@ export const make = Effect.gen(function* () {
         };
         await restoreFocus();
         const target = await runPromise(previewManager.getAutofillTarget(contents, frame));
-        if (!target) return false;
+        if (!target || lifetime.signal.aborted) return false;
         if (!openProtonPicker) {
           const provider = makeProtonPassProvider();
           openProtonPicker = makeProtonPassPicker(
@@ -746,9 +748,11 @@ export const make = Effect.gen(function* () {
             },
           },
           makeNativeProtonPassPickerUi(window, Electron, restoreFocus),
+          lifetime.signal,
         );
         return true;
       } finally {
+        lifetime.dispose();
         protonPickerBusy = false;
       }
     };

@@ -3,7 +3,9 @@
 In the desktop app's integrated browser, focus a login field and click the **Proton Pass** key
 in the browser toolbar. Search by login or vault name. Logins already linked to this site appear
 first. Use the arrow keys and Enter, or click a row. **Link & fill** saves the association for the
-exact origin and profile; **Fill** reuses it. The form is never submitted automatically.
+exact origin and profile; **Fill** reuses it. This link is your selection in Crew, not a match
+against an entry’s saved website in Proton Pass. Check the displayed origin before linking
+an item. The form is never submitted automatically.
 
 For a non-localhost HTTP page, Crew shows the exact origin and asks you to confirm the unencrypted
 connection before linking or reading credentials. Cancelling leaves the fields and links unchanged.

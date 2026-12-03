@@ -1,6 +1,12 @@
 import { expect, it, vi } from "vite-plus/test";
 import * as NodeVM from "node:vm";
-import { makeProtonPassPicker, restoreAutofillWebviewFocus } from "./ProtonPassPicker.ts";
+import * as NodeEvents from "node:events";
+import {
+  makeNativeProtonPassPickerUi,
+  makeProtonPassPicker,
+  restoreAutofillWebviewFocus,
+  watchProtonPassTarget,
+} from "./ProtonPassPicker.ts";
 import { makeAutofill, type AutofillTarget, type LinkedLogin } from "./ProtonPassAutofill.ts";
 import { ProtonPassUnavailable } from "./ProtonPassCli.ts";
 import type { PickerData, PickerSelection } from "./ProtonPassPicker.ts";
@@ -16,7 +22,9 @@ const setup = (origin: string, linked = false) => {
       { shareId: "personal", title: "Personal" },
       { shareId: "work", title: "Infrastructure" },
     ]),
-    logins: vi.fn(async (vault: string) => (vault === "work" ? [login] : [])),
+    logins: vi.fn(async (vault: string, _signal?: AbortSignal) =>
+      vault === "work" ? [login] : [],
+    ),
     credentials: vi.fn(async () => {
       order.push("read");
       return { username: "test-user", password: "test-password" };
@@ -175,4 +183,89 @@ it("focuses only the exact owned host webview and rejects missing document focus
     restoreAutofillWebviewFocus(owner, contents as unknown as Electron.WebContents),
   ).rejects.toThrow();
   expect(contents.focus).toHaveBeenCalledOnce();
+});
+
+it("watches the guest, ignores frame navigation, and detaches its lifecycle listeners", () => {
+  const guest = new NodeEvents.EventEmitter();
+  const watch = watchProtonPassTarget(guest as unknown as Electron.WebContents);
+  guest.emit("did-start-navigation", { isMainFrame: false });
+  expect(watch.signal.aborted).toBe(false);
+  guest.emit("did-start-navigation", { isMainFrame: true });
+  expect(watch.signal.aborted).toBe(true);
+  watch.dispose();
+  expect(guest.eventNames()).toEqual([]);
+});
+
+it("closes the native picker when the target is destroyed and cancels in-flight metadata listing", async () => {
+  const { open, target, provider } = setup("https://switch.test");
+  const guest = new NodeEvents.EventEmitter();
+  const lifetime = watchProtonPassTarget(guest as unknown as Electron.WebContents);
+  const started = Promise.withResolvers<void>();
+  const interrupted = vi.fn();
+  provider.logins.mockImplementation(async (_vault, signal) => {
+    expect(signal?.aborted).toBe(false);
+    started.resolve();
+    return new Promise((resolve) => {
+      signal?.addEventListener(
+        "abort",
+        () => {
+          interrupted();
+          resolve([]);
+        },
+        { once: true },
+      );
+    });
+  });
+  const shown = Promise.withResolvers<void>();
+  const rendererSelection = Promise.withResolvers<never>();
+  const destroyed = vi.fn();
+  class NativePicker extends NodeEvents.EventEmitter {
+    private closed = false;
+    webContents = {
+      setWindowOpenHandler() {},
+      on() {},
+      executeJavaScript(code: string) {
+        return code === "globalThis.picker.promise" ? rendererSelection.promise : Promise.resolve();
+      },
+    };
+    setContentProtection() {}
+    async loadURL() {}
+    show() {
+      shown.resolve();
+    }
+    isDestroyed() {
+      return this.closed;
+    }
+    isFocused() {
+      return true;
+    }
+    destroy() {
+      this.closed = true;
+      destroyed();
+      this.emit("closed");
+    }
+  }
+  const owner = { isDestroyed: () => false, isFocused: () => true };
+  const native = { BrowserWindow: NativePicker, nativeTheme: { shouldUseDarkColors: false } };
+  const restoreFocus = vi.fn(async () => {});
+  const result = open(
+    target,
+    makeNativeProtonPassPickerUi(
+      owner as Electron.BrowserWindow,
+      native as unknown as Parameters<typeof makeNativeProtonPassPickerUi>[1],
+      restoreFocus,
+    ),
+    lifetime.signal,
+  );
+  try {
+    await Promise.all([shown.promise, started.promise]);
+    guest.emit("destroyed");
+    await result;
+    expect(destroyed).toHaveBeenCalledOnce();
+    expect(interrupted).toHaveBeenCalledTimes(2);
+    expect(restoreFocus).not.toHaveBeenCalled();
+    expect(provider.credentials).not.toHaveBeenCalled();
+  } finally {
+    lifetime.dispose();
+  }
 });
