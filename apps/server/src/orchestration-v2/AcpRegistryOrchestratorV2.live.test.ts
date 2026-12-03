@@ -1,6 +1,7 @@
 import * as CuaControl from "../cua/CuaControl.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -32,6 +33,7 @@ import * as CodexInstallation from "../provider/CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../provider/CodexManagedTokenBroker.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistryHydration from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -50,7 +52,8 @@ import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts
 // The opt-in Registry fixture reuses the agent's credentials without storing them in the database.
 const fixtureEnvironmentId = EnvironmentId.make("00000000-0000-4000-8000-000000000001");
 const layerPlatformTest = Layer.mergeAll(
-  NodeServices.layer,
+  ProviderInstallationGate.layer,
+  Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
   Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
     resolveLink: () => Effect.die("unused title link"),
   }),
@@ -115,7 +118,7 @@ const layerProviderInstanceRegistry = ProviderInstanceRegistryHydration.layer.pi
         Layer.provide(layerServerConfig),
         Layer.provide(layerPlatformTest),
       ),
-      NodeServices.layer,
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
       FetchHttpClient.layer,
       OpenCodeRuntime.layer.pipe(
         Layer.provide(OpenCodeServerLedger.layerTest),
@@ -130,6 +133,7 @@ const layerProviderInstanceRegistry = ProviderInstanceRegistryHydration.layer.pi
       AntigravityInstallation.AntigravityInstallation.layer.pipe(
         Layer.provide(layerServerConfig.pipe(Layer.provide(layerPlatformTest))),
         Layer.provide(FetchHttpClient.layer),
+        Layer.provide(Layer.mergeAll(layerServerSettings, ModelManifest.layerTest)),
         Layer.provide(layerPlatformTest),
       ),
       Layer.mock(CodexInstallation.CodexInstallation)({
@@ -145,11 +149,11 @@ const layerProviderInstanceRegistry = ProviderInstanceRegistryHydration.layer.pi
 const layerLive = RuntimeLayer.layer.pipe(
   Layer.provide(TestUsageService.layer),
   Layer.provide(McpSessionRegistryTestkit.layer),
-  Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStore),
   Layer.provide(layerServerConfig),
   Layer.provide(layerServerSettings),
   Layer.provide(layerProviderInstanceRegistry),
+  Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(ResetCreditCoordinator.layer),
   Layer.provide(layerBackgroundPolicy),
   Layer.provide(ProviderTurnStartServiceTestkit.layer),

@@ -23,6 +23,7 @@ import * as Sink from "effect/Sink";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { fromYaml } from "@t3tools/shared/schemaYaml";
 
 import {
   buildDesktopBundles,
@@ -43,6 +44,7 @@ import {
   packWindowsServerAsar,
   preflightWindowsDesktopBuild,
   renderMacPasskeyEntitlements,
+  resolveMacFileExclusions,
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
@@ -57,8 +59,10 @@ import {
   ancestorNodeModulesPaths,
   copyDirectoryPreservingSymlinks,
   LinuxBrowserSecretHostError,
+  LinuxPackagedAppMissingError,
   MacPackagedAppMissingError,
   stageBrowserSecret,
+  validateLinuxPackagedPayload,
   validateMacPackagedPayload,
   validateWindowsPackagedPayload,
   verifyPackagedBundleIsSelfContained,
@@ -296,6 +300,7 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
   readonly copyUnpackedNatives: boolean;
   readonly cuaFileCount?: number;
   readonly cuaPackage?: string;
+  readonly speechDllCount?: number;
   readonly serverEntrySource?: string;
   readonly wslRuntime?: "valid" | "loose-server-tree" | "missing-pty" | "bad-digest";
   readonly targetArch?: "x64" | "arm64";
@@ -324,6 +329,16 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
     );
     yield* fs.makeDirectory(path.dirname(file), { recursive: true });
     yield* fs.writeFileString(file, "export {};\n");
+  }
+
+  for (let index = 0; index < (input.speechDllCount ?? 0); index += 1) {
+    const file = path.join(
+      sourceDir,
+      "node_modules/@transcribe-cpp/win32-x64-cpu-vulkan/artifact",
+      `ggml-cpu-${index}.dll`,
+    );
+    yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+    yield* fs.writeFileString(file, "native speech library");
   }
 
   const generatedAsarPath = path.join(tempDir, WINDOWS_SERVER_ASAR_RESOURCE);
@@ -389,8 +404,9 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
   } as const;
 });
 
-const makeMacPayloadFixture = Effect.fn("test.makeMacPayloadFixture")(function* (input: {
+const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function* (input: {
   readonly serverEntrySource?: string;
+  readonly resourcesPath?: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -401,7 +417,10 @@ const makeMacPayloadFixture = Effect.fn("test.makeMacPayloadFixture")(function* 
   yield* fs.writeFileString(serverEntryPath, input.serverEntrySource ?? "console.log('server');\n");
 
   const stageDistDir = path.join(tempDir, "dist");
-  const resourcesDir = path.join(stageDistDir, "mac-arm64/T3 Code.app/Contents/Resources");
+  const resourcesDir = path.join(
+    stageDistDir,
+    input.resourcesPath ?? "mac-arm64/T3 Code.app/Contents/Resources",
+  );
   yield* fs.makeDirectory(resourcesDir, { recursive: true });
   yield* Effect.promise(() =>
     createPackageWithOptions(sourceDir, path.join(resourcesDir, "app.asar"), {}),
@@ -416,10 +435,13 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
   });
 
   it("brands desktop display names while preserving channel executable names", () => {
-    assert.equal(resolveDesktopProductName("0.1.0"), "Crew");
-    assert.equal(resolveDesktopProductName("0.0.17-nightly.20260413.42"), "Crew (Nightly)");
-    assert.equal(resolveWindowsExecutableName("0.1.0"), "T3 Code (Beta)");
-    assert.equal(resolveWindowsExecutableName("0.0.17-nightly.20260413.42"), "T3 Code (Nightly)");
+    assert.equal(resolveDesktopProductName("0.1.0", {}), "Crew");
+    assert.equal(resolveDesktopProductName("0.0.17-nightly.20260413.42", {}), "Crew (Nightly)");
+    assert.equal(resolveWindowsExecutableName("0.1.0", {}), "T3 Code (Beta)");
+    assert.equal(
+      resolveWindowsExecutableName("0.0.17-nightly.20260413.42", {}),
+      "T3 Code (Nightly)",
+    );
   });
 
   it("uses Crew artwork without requiring a release profile", () => {
@@ -757,6 +779,71 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it.effect("names the Electron window class in the Linux desktop entry", () =>
+    Effect.gen(function* () {
+      const linux = yield* createBuildConfig(
+        "linux",
+        "AppImage",
+        "0.0.33",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+
+      assert.nestedPropertyVal(linux, "linux.desktop.entry.StartupWMClass", "com.t3tools.T3Code");
+    }),
+  );
+
+  it.effect("names updatable AppImages without a version and apart per channel", () =>
+    Effect.gen(function* () {
+      const appImageName = (version: string) =>
+        createBuildConfig("linux", "AppImage", version, false, false, undefined, undefined).pipe(
+          Effect.map((config) => (config.appImage as { artifactName: string }).artifactName),
+        );
+
+      const stable = yield* appImageName("0.0.37");
+      const nightly = yield* appImageName("0.0.38-nightly.20261026.3740");
+
+      assert.notInclude(stable, "${version}");
+      assert.notInclude(nightly, "${version}");
+      assert.notEqual(stable, nightly);
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { GITHUB_REPOSITORY: "pingdotgg/t3code" } }),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("declares Calendar access for hosted commands in macOS builds", () =>
+    Effect.gen(function* () {
+      for (const version of ["0.1.0", "0.1.1-nightly.20261019.1"]) {
+        for (const signed of [false, true]) {
+          const config = yield* createBuildConfig(
+            "mac",
+            "dmg",
+            version,
+            signed,
+            false,
+            undefined,
+            undefined,
+          );
+          const mac = config.mac as { extendInfo: Record<string, unknown> };
+          for (const key of [
+            "NSCalendarsUsageDescription",
+            "NSCalendarsFullAccessUsageDescription",
+            "NSCalendarsWriteOnlyAccessUsageDescription",
+          ]) {
+            assert.isString(mac.extendInfo[key], `${version}, signed=${signed}: ${key}`);
+            assert.isNotEmpty(mac.extendInfo[key]);
+          }
+        }
+      }
+    }),
+  );
+
   // pnpm writes "set this to true or false" placeholders into allowBuilds when a
   // tarball changes. pnpm ignores them, but the release build decode rejects them.
   it.effect("decodes the repo allowBuilds and every file: tarball it names exists", () =>
@@ -916,8 +1003,11 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
       assert.notProperty(mac, "asar");
       assert.notProperty(linux, "asar");
-      assert.notProperty(mac, "asarUnpack");
+      assert.deepStrictEqual(mac.asarUnpack, [
+        "**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}",
+      ]);
       assert.deepStrictEqual(linux.asarUnpack, [
+        "**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}",
         "**/node_modules/@trycua/**",
         "**/node_modules/@ubjs/**",
       ]);
@@ -1003,48 +1093,41 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })))),
   );
 
-  it.effect(
-    "does not emit an upstream-identified Debian package for Morrowbyte Linux builds",
-    () => {
-      const previousProfile = process.env.T3CODE_DESKTOP_PROFILE;
-      process.env.T3CODE_DESKTOP_PROFILE = "morrowbyte";
-      return Effect.gen(function* () {
-        const config = yield* createBuildConfig(
-          "linux",
-          "AppImage",
-          "1.2.3-nightly.20261013.1",
-          false,
-          false,
-          undefined,
-          undefined,
-        );
-
-        assert.deepStrictEqual((config.linux as Record<string, unknown>).target, ["AppImage"]);
-      }).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            if (previousProfile === undefined) delete process.env.T3CODE_DESKTOP_PROFILE;
-            else process.env.T3CODE_DESKTOP_PROFILE = previousProfile;
-          }),
-        ),
-        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+  it.effect("keeps the versioned AppImage as the only Morrowbyte Linux release target", () =>
+    Effect.gen(function* () {
+      const config = yield* createBuildConfig(
+        "linux",
+        "AppImage",
+        "1.2.3-nightly.20261013.1",
+        false,
+        false,
+        undefined,
+        undefined,
       );
-    },
+
+      assert.deepStrictEqual((config.linux as Record<string, unknown>).target, ["AppImage"]);
+      assert.equal(config.artifactName, "T3-Code-${version}-x86_64.${ext}");
+      assert.notProperty(config, "appImage");
+      assert.isNotNull(config.publish);
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, { T3CODE_DESKTOP_PROFILE: "morrowbyte" }),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { GITHUB_REPOSITORY: "morrowbyte/t3code" } }),
+        ),
+      ),
+    ),
   );
 
   it.effect("brands configurable installers while retaining an explicit installer identity", () => {
-    const previousProfile = process.env.T3CODE_DESKTOP_PROFILE;
-    const previousName = process.env.T3CODE_DESKTOP_PRODUCT_NAME;
-    const previousAppId = process.env.T3CODE_DESKTOP_APP_ID;
-    const previousInstallerGuid = process.env.T3CODE_DESKTOP_INSTALLER_GUID;
-    const previousExecutable = process.env.T3CODE_DESKTOP_EXECUTABLE_NAME;
-    delete process.env.T3CODE_DESKTOP_EXECUTABLE_NAME;
-    process.env.T3CODE_DESKTOP_PROFILE = "morrowbyte";
-    process.env.T3CODE_DESKTOP_APP_ID = "com.morrowbyte.t3code";
-    process.env.T3CODE_DESKTOP_PRODUCT_NAME = "Crew";
-    process.env.T3CODE_DESKTOP_INSTALLER_GUID = "11111111-2222-3333-4444-555555555555";
+    const environment: NodeJS.ProcessEnv = {
+      T3CODE_DESKTOP_PROFILE: "morrowbyte",
+      T3CODE_DESKTOP_APP_ID: "com.morrowbyte.t3code",
+      T3CODE_DESKTOP_PRODUCT_NAME: "Crew",
+      T3CODE_DESKTOP_INSTALLER_GUID: "11111111-2222-3333-4444-555555555555",
+    };
     return Effect.gen(function* () {
-      assert.equal(resolveDesktopProductName("1.2.3-nightly.20261014.1"), "Crew");
+      assert.equal(resolveDesktopProductName("1.2.3-nightly.20261014.1", environment), "Crew");
       const win = yield* createBuildConfig(
         "win",
         "nsis",
@@ -1070,7 +1153,10 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       });
       assert.equal(win.productName, "Crew");
       assert.equal(linux.productName, "Crew");
-      assert.equal(resolveWindowsExecutableName("1.2.3-nightly.20261014.1"), "Morrowbyte");
+      assert.equal(
+        resolveWindowsExecutableName("1.2.3-nightly.20261014.1", environment),
+        "Morrowbyte",
+      );
       assert.equal((win.win as Record<string, unknown>).executableName, "Morrowbyte");
       assert.equal((linux.linux as Record<string, unknown>).executableName, "t3code");
       assert.equal((win.nsis as Record<string, unknown>).shortcutName, "Crew");
@@ -1083,9 +1169,9 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         (win.nsis as Record<string, unknown>).guid,
         "11111111-2222-3333-4444-555555555555",
       );
-      process.env.T3CODE_DESKTOP_EXECUTABLE_NAME = "T3 Code (Morrowbyte Nightly)";
+      environment.T3CODE_DESKTOP_EXECUTABLE_NAME = "T3 Code (Morrowbyte Nightly)";
       assert.equal(
-        resolveWindowsExecutableName("1.2.3-nightly.20261014.1"),
+        resolveWindowsExecutableName("1.2.3-nightly.20261014.1", environment),
         "T3 Code (Morrowbyte Nightly)",
       );
       assert.deepStrictEqual(win.extraMetadata, {
@@ -1094,20 +1180,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         t3codeAppId: "com.morrowbyte.t3code",
       });
     }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          if (previousProfile === undefined) delete process.env.T3CODE_DESKTOP_PROFILE;
-          else process.env.T3CODE_DESKTOP_PROFILE = previousProfile;
-          if (previousName === undefined) delete process.env.T3CODE_DESKTOP_PRODUCT_NAME;
-          else process.env.T3CODE_DESKTOP_PRODUCT_NAME = previousName;
-          if (previousAppId === undefined) delete process.env.T3CODE_DESKTOP_APP_ID;
-          else process.env.T3CODE_DESKTOP_APP_ID = previousAppId;
-          if (previousInstallerGuid === undefined) delete process.env.T3CODE_DESKTOP_INSTALLER_GUID;
-          else process.env.T3CODE_DESKTOP_INSTALLER_GUID = previousInstallerGuid;
-          if (previousExecutable === undefined) delete process.env.T3CODE_DESKTOP_EXECUTABLE_NAME;
-          else process.env.T3CODE_DESKTOP_EXECUTABLE_NAME = previousExecutable;
-        }),
-      ),
+      Effect.provideService(HostProcess.Environment, environment),
       Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
     );
   });
@@ -1253,6 +1326,30 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       }),
     ),
   );
+
+  it("drops the other architecture's Darwin prebuilds from single-architecture Mac builds", () => {
+    const excludes = (arch: "arm64" | "x64" | "universal", file: string) =>
+      resolveMacFileExclusions(arch).some((glob) => NodePath.matchesGlob(file, glob.slice(1)));
+    const x64 = [
+      "node_modules/node-pty/prebuilds/darwin-x64/pty.node",
+      "node_modules/objc-js/prebuilds/darwin-x64/node.napi.node",
+    ];
+    const arm64 = [
+      "node_modules/node-pty/prebuilds/darwin-arm64/pty.node",
+      "node_modules/objc-js/prebuilds/darwin-arm64/node.napi.armv8.node",
+    ];
+
+    for (const file of x64) {
+      assert.isTrue(excludes("arm64", file), file);
+      assert.isFalse(excludes("x64", file), file);
+      assert.isFalse(excludes("universal", file), file);
+    }
+    for (const file of arm64) {
+      assert.isTrue(excludes("x64", file), file);
+      assert.isFalse(excludes("arm64", file), file);
+      assert.isFalse(excludes("universal", file), file);
+    }
+  });
 
   it.effect("unpacks target Windows natives while excluding the other architecture", () =>
     Effect.scoped(
@@ -1861,28 +1958,32 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("allows only bounded ASAR-declared CUA packages beyond the Windows base budget", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fixture = yield* makeWindowsPayloadFixture({
-          copyUnpackedNatives: true,
-          cuaFileCount: 107,
-        });
-        const result = yield* validateWindowsPackagedPayload({
-          stageDistDir: fixture.stageDistDir,
-          appExecutableName: fixture.appExecutableName,
-          targetArch: "x64",
-          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
-        });
-        assert.isAbove(result.fileCount, WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT);
-        assert.lengthOf(
-          result.unpackedFiles.filter((file) =>
-            file.startsWith("node_modules/@trycua/cua-driver/"),
-          ),
-          107,
-        );
-      }),
-    ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  it.effect(
+    "allows bounded ASAR-declared CUA and speech files beyond the Windows base budget",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fixture = yield* makeWindowsPayloadFixture({
+            copyUnpackedNatives: true,
+            cuaFileCount: 107,
+            speechDllCount: 22,
+          });
+          const result = yield* validateWindowsPackagedPayload({
+            stageDistDir: fixture.stageDistDir,
+            appExecutableName: fixture.appExecutableName,
+            targetArch: "x64",
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+            fileLimit: 5,
+          });
+          assert.equal(result.fileCount, 5 + 107 + 22);
+          assert.lengthOf(
+            result.unpackedFiles.filter((file) =>
+              file.startsWith("node_modules/@trycua/cua-driver/"),
+            ),
+            107,
+          );
+        }),
+      ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
   it.effect("keeps loose files outside the CUA allowance", () =>
@@ -2021,7 +2122,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
   it.effect("rejects a macOS app whose packaged server bundle cannot resolve", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const fixture = yield* makeMacPayloadFixture({
+        const fixture = yield* makePackagedAppFixture({
           serverEntrySource: 'import "t3code-deliberately-missing-package";\n',
         });
         const error = yield* validateMacPackagedPayload({
@@ -2037,10 +2138,61 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
   it.effect("accepts a macOS app whose packaged server bundle resolves", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const fixture = yield* makeMacPayloadFixture({});
+        const fixture = yield* makePackagedAppFixture({});
         yield* validateMacPackagedPayload({ stageDistDir: fixture.stageDistDir });
       }),
     ),
+  );
+
+  it.effect("never runs an untrusted macOS bundle", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const marker = path.join(yield* fs.makeTempDirectoryScoped(), "ran");
+        const fixture = yield* makePackagedAppFixture({
+          serverEntrySource: `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "");\n`,
+        });
+        yield* validateMacPackagedPayload({ stageDistDir: fixture.stageDistDir });
+        assert.isFalse(yield* fs.exists(marker));
+      }),
+    ).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { T3CODE_DESKTOP_UNTRUSTED_BUNDLE: "true" } }),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("packages the macOS preview's PR bundle as untrusted", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workflow = yield* fs.readFileString(
+        yield* path.fromFileUrl(
+          new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
+        ),
+      );
+      const { jobs } = yield* Schema.decodeEffect(
+        fromYaml(
+          Schema.Struct({
+            jobs: Schema.Record(
+              Schema.String,
+              Schema.Struct({
+                uses: Schema.optional(Schema.String),
+                with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+              }),
+            ),
+          }),
+        ),
+      )(workflow);
+      const packaging = Object.values(jobs).filter(
+        (job) => job.uses === "./.github/workflows/release-desktop.yml",
+      );
+      assert.isNotEmpty(packaging);
+      for (const job of packaging) assert.strictEqual(job.with?.untrusted_bundle, true);
+    }),
   );
 
   it.effect("rejects a macOS stage without a packaged app", () =>
@@ -2066,6 +2218,29 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const error = yield* validateMacPackagedPayload({ stageDistDir }).pipe(Effect.flip);
 
         assert.instanceOf(error, BundleNotSelfContainedError);
+      }),
+    ),
+  );
+
+  it.effect("rejects a Linux app whose packaged server bundle cannot resolve", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makePackagedAppFixture({
+          resourcesPath: "linux-arm64-unpacked/resources",
+          serverEntrySource: 'import "t3code-deliberately-missing-package";\n',
+        });
+        const error = yield* validateLinuxPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+        }).pipe(Effect.flip);
+        assert.instanceOf(error, BundleNotSelfContainedError);
+        assert.include(error.output, "t3code-deliberately-missing-package");
+
+        const emptyStage = yield* fs.makeTempDirectoryScoped({ prefix: "t3-linux-payload-test-" });
+        const missing = yield* validateLinuxPackagedPayload({ stageDistDir: emptyStage }).pipe(
+          Effect.flip,
+        );
+        assert.instanceOf(missing, LinuxPackagedAppMissingError);
       }),
     ),
   );

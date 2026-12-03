@@ -18,7 +18,7 @@ const SILENT_LEVELS: ReadonlyArray<number> = Array<number>(VOICE_WAVEFORM_SAMPLE
 export type VoiceInputTarget = {
   readonly ownerKey: string;
   readonly label?: string;
-  readonly readDraft: () => VoiceDraftSnapshot | null;
+  readonly readDraft: () => (VoiceDraftSnapshot & { readonly revision: number }) | null;
   readonly commitDraft: VoiceInputControllerDependencies["commitDraft"];
   readonly subscribe: () => () => void;
   readonly transcriber?: VoiceTranscriber | null;
@@ -61,8 +61,7 @@ export function createVoiceInputTarget(
     ownerKey,
     readDraft: () => {
       const text = readText();
-      if (text === null) return null;
-      return { ownerKey, text, selection, revision };
+      return text === null ? null : { ownerKey, text, selection, revision };
     },
     commitDraft,
     subscribe: () => {
@@ -86,6 +85,8 @@ export class VoiceInputSession {
   readonly controller: VoiceInputController;
   private readonly dependencies: VoiceInputSessionDependencies;
   private target: VoiceInputTarget | null = null;
+  private startText: string | null = null;
+  private startRevision: number | null = null;
   private unsubscribe: (() => void) | null = null;
   private snapshot: VoiceInputSnapshot = {
     state: IDLE_STATE,
@@ -108,8 +109,19 @@ export class VoiceInputSession {
           ? dependencies.getTranscriber()
           : this.target.transcriber,
       onStateChange: (state) => this.handleStateChange(state),
-      readDraft: () => this.target?.readDraft() ?? null,
-      commitDraft: (text, selection) => this.target?.commitDraft(text, selection),
+      // The target's selection is fixed at start, so a draft changed since refuses the transcript.
+      readDraft: () => {
+        const draft = this.target?.readDraft() ?? null;
+        return draft !== null &&
+          draft.text === this.startText &&
+          draft.revision === this.startRevision
+          ? draft
+          : null;
+      },
+      commitDraft: (text, selection) => {
+        this.stopObservingDraft();
+        this.target?.commitDraft(text, selection);
+      },
     });
   }
 
@@ -148,22 +160,21 @@ export class VoiceInputSession {
     if (voiceInputBlocksSubmission(this.controller.currentState)) return Promise.resolve();
     this.target = target;
     this.unsubscribe = target.subscribe();
+    const draft = target.readDraft();
+    this.startText = draft?.text ?? null;
+    this.startRevision = draft?.revision ?? null;
     return this.controller.start();
   }
 
   dispose(): void {
     this.controller.dispose();
     this.stopRecordingActivity();
-    this.unsubscribe?.();
-    this.unsubscribe = null;
+    this.stopObservingDraft();
     this.listeners.clear();
   }
 
   private handleStateChange(state: VoiceInputState): void {
-    if (!voiceInputBlocksSubmission(state)) {
-      this.unsubscribe?.();
-      this.unsubscribe = null;
-    }
+    if (!voiceInputBlocksSubmission(state)) this.stopObservingDraft();
     const previousPhase = this.snapshot.state.phase;
     let elapsedSeconds = this.snapshot.elapsedSeconds;
     if (state.phase !== previousPhase) {
@@ -183,6 +194,11 @@ export class VoiceInputSession {
     if (state.phase === "recording" && previousPhase !== "recording") {
       this.startRecordingActivity();
     }
+  }
+
+  private stopObservingDraft(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
   }
 
   private startRecordingActivity(): void {

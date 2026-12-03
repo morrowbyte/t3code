@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { DesktopHostTelemetryMessage } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -40,6 +41,7 @@ function layerElectronApp(
     metadata: Effect.die("unexpected metadata read"),
     name: Effect.succeed("T3 Code"),
     systemLocale: Effect.succeed("en-US"),
+    preferredSystemLanguages: Effect.succeed(["en-US"]),
     whenReady: Effect.void,
     requestSingleInstanceLock: Effect.succeed(true),
     quit: Effect.void,
@@ -94,6 +96,7 @@ describe("DesktopTelemetryPublisher", () => {
               Layer.succeed(DesktopShellEnvironment.DesktopShellEnvironment, {
                 installIntoProcess: Effect.succeed(true),
                 awaitDiscovery: Effect.succeed(true),
+                awaitUserShellDiscovery: Effect.succeed(true),
                 updates: Stream.make({
                   version: 1,
                   type: "shellEnvironment",
@@ -437,23 +440,26 @@ it.effect(
         Layer.provide(
           Layer.mergeAll(
             NodeServices.layer,
+            NodeCrypto.layerSecureRandom,
             layerElectronApp([]),
             layerHistory,
             Layer.succeed(DesktopShellEnvironment.DesktopShellEnvironment, {
               installIntoProcess: Effect.succeed(false),
               awaitDiscovery: Effect.succeed(false),
+              awaitUserShellDiscovery: Effect.succeed(false),
               updates: Stream.empty,
             }),
-            Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor)({
+            Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor, {
               isOnBatteryPower: Effect.succeed(false),
               getSystemIdleTime: Effect.succeed(0),
               getSystemIdleState: () => Effect.succeed("active"),
-              getCurrentThermalState: Effect.succeed("nominal"),
+              getCurrentThermalState:
+                Effect.succeed<ElectronPowerMonitor.ElectronThermalState>("nominal"),
               onSimpleEvent: () => Effect.void,
               onThermalStateChange: () => Effect.void,
               onSpeedLimitChange: () => Effect.void,
             }),
-            Layer.mock(MainRendererDiagnostics.MainRendererDiagnostics)({
+            Layer.mock(MainRendererDiagnostics.MainRendererDiagnostics, {
               read: () =>
                 Effect.gen(function* () {
                   reads++;

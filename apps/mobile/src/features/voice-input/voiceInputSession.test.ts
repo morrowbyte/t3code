@@ -203,28 +203,34 @@ describe("global voice input", () => {
 
   it("appends to the starting draft after its screen leaves and another draft opens", async () => {
     const { session, recorder } = createSession();
-    const drafts = new Map([
-      ["first", "original prompt"],
-      ["second", "other prompt"],
-    ]);
+    const registry = AtomRegistry.make();
+    const drafts = Atom.make(
+      new Map([
+        ["first", "original prompt"],
+        ["second", "other prompt"],
+      ]),
+    );
     let visibleDraft = "first";
     const targetKey = visibleDraft;
     await session.start(
-      createTarget(
+      createVoiceInputTarget(
         targetKey,
-        () => drafts.get(targetKey) ?? null,
-        (text) => drafts.set(targetKey, text),
+        () => registry.get(drafts).get(targetKey) ?? null,
+        (text) => registry.set(drafts, new Map(registry.get(drafts)).set(targetKey, text)),
         { start: 15, end: 15 },
+        (onChange) => registry.subscribe(drafts, onChange),
       ),
     );
     visibleDraft = "second";
+    registry.set(drafts, new Map(registry.get(drafts)));
     expect(session.controller.currentState.phase).toBe("recording");
     expect(recorder.stop).not.toHaveBeenCalled();
     await session.controller.stop();
 
-    expect(drafts.get("first")).toBe("original prompt spoken text");
-    expect(drafts.get(visibleDraft)).toBe("other prompt");
+    expect(registry.get(drafts).get("first")).toBe("original prompt spoken text");
+    expect(registry.get(drafts).get(visibleDraft)).toBe("other prompt");
     expect(session.controller.currentState.phase).toBe("idle");
+    registry.dispose();
   });
 
   it.each(["preparing", "recording", "transcribing"] as const)(
@@ -289,6 +295,20 @@ describe("global voice input", () => {
       expect(session.controller.currentState.error).toContain("draft changed");
     },
   );
+
+  it("retries a failed start against the draft as edited since", async () => {
+    const { session, prepare } = createSession();
+    prepare.mockRejectedValueOnce(new Error("model unavailable"));
+    let text = "first";
+    const commit = vi.fn();
+    await session.start(createTarget("first", () => text, commit, { start: 5, end: 5 }));
+    expect(session.controller.currentState.phase).toBe("error");
+    text = "first draft";
+    await session.retry();
+    await session.controller.stop();
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(commit).toHaveBeenCalledWith("first spoken text draft", { start: 17, end: 17 });
+  });
 
   it("finishes the original draft at the recording limit while it is off screen", async () => {
     const { session, recorder } = createSession();
