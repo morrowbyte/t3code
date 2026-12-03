@@ -450,6 +450,7 @@ export const CodexDriver: ProviderDriver<
           (draft, catalog) => stampIdentity({ ...applyCodexModelCatalog(draft, catalog), setup }),
         ),
       checkProvider,
+      retainVersionAdvisoryWhileRechecking: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>
