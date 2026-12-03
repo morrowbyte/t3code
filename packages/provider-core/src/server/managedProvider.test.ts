@@ -664,6 +664,80 @@ describe("makeManagedServerProvider", () => {
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 
+  it.effect(
+    "keeps the previous update through same-install refresh and drops it on new evidence",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const advice = {
+            status: "behind_latest",
+            currentVersion: "1.0.0",
+            latestVersion: "1.1.0",
+            canUpdate: true,
+            updateCommand: maintenanceCapabilities.update.command,
+            checkedAt: refreshedSnapshot.checkedAt,
+            message: null,
+          } satisfies NonNullable<ServerProvider["versionAdvisory"]>;
+          const publishInitialAdvice = yield* Deferred.make<void>();
+          const releaseRecheck = yield* Deferred.make<void>();
+          const recheckPublished = yield* Deferred.make<void>();
+          const calls = yield* Ref.make(0);
+          const probe = yield* Ref.make(refreshedSnapshot);
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.get(probe),
+            retainVersionAdvisoryWhileRechecking: true,
+            enrichSnapshot: ({ snapshot, publishSnapshot }) =>
+              Effect.gen(function* () {
+                assert.isUndefined(snapshot.versionAdvisory);
+                const call = yield* Ref.updateAndGet(calls, (count) => count + 1);
+                if (call === 1) {
+                  yield* publishSnapshot({ ...snapshot, versionAdvisory: advice });
+                  yield* Deferred.succeed(publishInitialAdvice, undefined);
+                } else if (call === 2) {
+                  yield* Deferred.await(releaseRecheck);
+                  yield* publishSnapshot({
+                    ...snapshot,
+                    versionAdvisory: {
+                      ...advice,
+                      latestVersion: "1.0.0",
+                      status: "current",
+                      canUpdate: false,
+                    },
+                  });
+                  yield* Deferred.succeed(recheckPublished, undefined);
+                }
+              }),
+            refreshInterval: "1 hour",
+          });
+
+          yield* Deferred.await(publishInitialAdvice);
+          const updatesFiber = yield* Stream.take(provider.streamChanges, 3).pipe(
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* provider.refresh;
+          assert.deepStrictEqual((yield* provider.getSnapshot).versionAdvisory, advice);
+
+          yield* Deferred.succeed(releaseRecheck, undefined);
+          yield* Deferred.await(recheckPublished);
+
+          yield* Ref.set(probe, { ...refreshedSnapshot, version: "1.1.0" });
+          yield* provider.refresh;
+          const updates = Array.from(yield* Fiber.join(updatesFiber));
+          assert.deepStrictEqual(
+            updates.map((snapshot) => snapshot.versionAdvisory?.status),
+            ["behind_latest", "current", undefined],
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
   it.effect("ignores stale enrichment callbacks after a newer refresh advances generation", () =>
     Effect.scoped(
       Effect.gen(function* () {
