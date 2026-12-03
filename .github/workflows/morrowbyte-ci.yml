@@ -108,6 +108,11 @@ jobs:
       - name: Install Linux build and browser prerequisites
         if: inputs.runner_backend == 'boat' || vars.MORROWBYTE_CI_BACKEND == 'boat'
         run: |
+          # The Boat image's deprecated PHP PPA is unrelated to these packages.
+          # Remove only that source on the disposable runner before Playwright refreshes apt.
+          if grep -RqsE 'https?://ppa\.launchpad(content)?\.net/ondrej/php/ubuntu([ /]|$)' /etc/apt/sources.list /etc/apt/sources.list.d; then
+            sudo add-apt-repository --remove --no-update --yes ppa:ondrej/php
+          fi
           sudo apt-get update
           sudo apt-get install -y libsecret-1-dev pkg-config
           node apps/server/node_modules/playwright-core/cli.js install-deps chromium
