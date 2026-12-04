@@ -662,3 +662,72 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   await expect.element(sideEditor).toHaveFocus();
   await expect.element(mainEditor).toHaveTextContent("main draft");
 });
+
+it("shows live work below older messages without moving the reader", async () => {
+  await import("~/index.css");
+  const history = threadWithHistory("live-edge-status", 32);
+  const latest = {
+    ...history.runs.at(-1)!,
+    status: "running" as const,
+    completedAt: null,
+  };
+  const thread = {
+    ...history,
+    runs: [...history.runs.slice(0, -1), latest],
+    items: history.items.slice(0, -1),
+  };
+  using _environment = installFakeEnvironment([thread]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({
+      initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`],
+    }),
+  );
+  await router.load();
+  const container = document.createElement("div");
+  container.style.cssText =
+    "width: min(1200px, 100vw); height: min(670px, 100vh); display: flex; flex-direction: column;";
+  await using _app = await render(<AppRoot router={router} />, { router: false, container });
+  await vi.waitFor(() =>
+    expect(
+      container.querySelector<HTMLElement>(".messages-timeline-scroll")!.clientHeight,
+    ).toBeGreaterThan(200),
+  );
+
+  const scroller = container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  await vi.waitFor(() =>
+    expect(scroller.scrollHeight - scroller.clientHeight).toBeGreaterThan(200),
+  );
+  await act(() => {
+    scroller.scrollTop = scroller.scrollHeight;
+  });
+  await vi.waitFor(() => expect(scroller.scrollTop).toBeGreaterThan(200));
+  const rect = scroller.getBoundingClientRect();
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseWheel",
+    x: rect.left + rect.width / 2,
+    y: rect.top + rect.height / 2,
+    deltaX: 0,
+    deltaY: -scroller.scrollHeight,
+  });
+  const jump = page.getByRole("button", { name: /Scroll to end/ });
+  await expect.element(jump).toBeVisible();
+  expect(scroller.scrollTop).toBeLessThan(150);
+  expect(jump.element().textContent).toContain("Working");
+
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "run.updated",
+      payload: history.runs.at(-1)!,
+    }),
+  );
+  await vi.waitFor(() => expect(jump.element().textContent).not.toContain("Working"));
+  expect(scroller.scrollTop).toBeLessThan(150);
+
+  await userEvent.click(jump);
+  await vi.waitFor(() => expect(scroller.scrollTop).toBeGreaterThan(200));
+  await expect.element(jump).not.toBeInTheDocument();
+});
