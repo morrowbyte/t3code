@@ -59,7 +59,7 @@ import type { VoiceConversationItem } from "@t3tools/client-runtime/live-voice";
 import { toastManager } from "../ui/toast";
 import type { CitedHistory } from "./citationProcedure";
 import type { TimelineNavigation } from "./timelineViewport";
-import { rememberTimelinePosition } from "./timelineScrollAnchoring";
+import { readTimelinePosition, rememberTimelinePosition } from "./timelineScrollAnchoring";
 import { useTimelineFollow } from "./useTimelineFollow";
 import { ThreadLinkBackButton } from "./ThreadLinkBackButton";
 import {
@@ -700,11 +700,24 @@ describe("MessagesTimeline messages", () => {
     await using screen = await renderElement(draw());
     await screen.getByRole("button", { name: "Show full message" }).click();
     const scroll = props.listRef.current!.getScrollableNode()!;
-    await act(() => {
-      scroll.scrollTop = 600;
-      scroll.dispatchEvent(new Event("scroll"));
+    // LegendList opens at the end; do not race that opening scroll.
+    await vi.waitFor(() => {
+      const end = scroll.scrollHeight - scroll.clientHeight;
+      expect(end).toBeGreaterThan(1200);
+      expect(scroll.scrollTop).toBe(end);
+      expect(readTimelinePosition(props.routeThreadKey)?.scrollOffset).toBe(end);
     });
-    await vi.waitFor(() => expect(scroll.scrollTop).toBeGreaterThan(500));
+    const readingOffset = scroll.scrollTop - 600;
+    await act(() => {
+      scroll.scrollTop = readingOffset;
+    });
+    // The native offset can change before the timeline records it for this thread.
+    await vi.waitFor(() =>
+      expect(readTimelinePosition(props.routeThreadKey)).toMatchObject({
+        atEnd: false,
+        scrollOffset: readingOffset,
+      }),
+    );
     await screen.rerender(draw(true));
     await screen.rerender(draw());
     await vi.waitFor(() => {
@@ -712,7 +725,9 @@ describe("MessagesTimeline messages", () => {
         screen.container.querySelector<HTMLElement>("[data-user-message-body]")?.dataset
           .userMessageCollapsed,
       ).toBe("false");
-      expect(props.listRef.current!.getScrollableNode()!.scrollTop).toBeGreaterThan(500);
+      expect(
+        Math.abs(props.listRef.current!.getScrollableNode()!.scrollTop - readingOffset),
+      ).toBeLessThanOrEqual(1);
     });
   });
 
