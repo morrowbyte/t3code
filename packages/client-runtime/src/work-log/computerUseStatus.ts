@@ -239,25 +239,8 @@ export function deriveComputerUseStatus({
       action: null,
     };
   if (latest !== lastComputer) return null;
-  const receipt = computerObservationReceipt(lastComputer);
-  if (receipt) {
-    const outcome =
-      lastComputer.status === "failed"
-        ? "Tool failed"
-        : lastComputer.status === "cancelled" || lastComputer.status === "interrupted"
-          ? "Tool stopped"
-          : null;
-    const phase = outcome
-      ? `${outcome} · observation policy unconfirmed`
-      : receipt.kind === "unconfirmed"
-        ? "Observation policy unconfirmed"
-        : receipt.mode === "disabled"
-          ? "Observation disabled at this call"
-          : receipt.active
-            ? "Observation allowed; reading at this call"
-            : "Observation allowed; idle at this call";
-    return present(lastComputer, lastComputer, phase, false);
-  }
+  const observationPhase = computerUseObservationPhase(lastComputer);
+  if (observationPhase) return present(lastComputer, lastComputer, observationPhase, false);
   const phase =
     lastComputer.status === "failed"
       ? "Tool failed"
@@ -265,6 +248,26 @@ export function deriveComputerUseStatus({
         ? "Tool stopped"
         : "Tool finished";
   return present(lastComputer, lastComputer, phase, false);
+}
+
+export function computerUseObservationPhase(item: ComputerTool): string | null {
+  const receipt = computerObservationReceipt(item);
+  if (!receipt) return null;
+  const outcome =
+    item.status === "failed"
+      ? "Tool failed"
+      : item.status === "cancelled" || item.status === "interrupted"
+        ? "Tool stopped"
+        : null;
+  return outcome
+    ? `${outcome} · observation policy unconfirmed`
+    : receipt.kind === "unconfirmed"
+      ? "Observation policy unconfirmed"
+      : receipt.mode === "disabled"
+        ? "Observation disabled at this call"
+        : receipt.active
+          ? "Observation allowed; reading at this call"
+          : "Observation allowed; idle at this call";
 }
 
 export function computerUseProjectionItems(

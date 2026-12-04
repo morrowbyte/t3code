@@ -1,7 +1,8 @@
 import "~/index.css";
 
-import type { ComponentProps } from "react";
+import { useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 
 vi.mock("~/hooks/useSettings", () => ({
@@ -13,7 +14,11 @@ vi.mock("../SidebarStageBackdrop", () => ({
   useSidebarStageBackdropVariant: () => null,
 }));
 
-import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
+import {
+  CollapsedComposerStopAction,
+  ComposerPrimaryActions,
+  useComposerStopPhase,
+} from "./ComposerPrimaryActions";
 
 function setup() {
   return {
@@ -118,11 +123,14 @@ it("allows retry after ten seconds and protects a late stop", async () => {
   await act(() => vi.advanceTimersByTime(9_999));
   expect(screen.getByRole("button", { name: "Stopping", exact: true }).element()).toBeDisabled();
   await act(() => vi.advanceTimersByTime(1));
-  await act(() =>
-    (
-      screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
-    ).click(),
-  );
+  const retry = screen.getByRole("button", { name: "Retry stop", exact: true });
+  await expect.element(retry).toHaveTextContent("Retry stop");
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("The stop request has not been confirmed.");
+  await userEvent.tab();
+  await expect.element(retry).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
   await screen.rerender(
     <ComposerPrimaryActions {...props} isRunning={false} canInterrupt={false} canResume />,
   );
@@ -193,4 +201,137 @@ it("swaps the collapsed composer's send button for Stop while a turn can be stop
     .toBeDisabled();
   await screen.rerender(collapsed({ canInterrupt: false }));
   await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
+});
+
+it("shows the retry in a narrow collapsed composer without moving its right edge", async () => {
+  const onInterrupt = vi.fn();
+  const view = (canInterrupt: boolean) => (
+    <div style={{ display: "flex", width: "260px", gap: "8px", alignItems: "center" }}>
+      <button
+        type="button"
+        aria-label="Expand composer"
+        className="min-w-0 flex-1 truncate text-left"
+      >
+        Ask anything...
+      </button>
+      <CollapsedComposerStopAction
+        canOperateThread
+        canInterrupt={canInterrupt}
+        runId="run"
+        hasSendableContent={false}
+        isEditingQueuedMessage={false}
+        onInterrupt={onInterrupt}
+      >
+        <button type="button">Send message</button>
+      </CollapsedComposerStopAction>
+    </div>
+  );
+  await using screen = await render(view(true));
+  using _timers = fakeTimers();
+  const stop = screen
+    .getByRole("button", { name: "Stop generation" })
+    .element() as HTMLButtonElement;
+  const rightEdge = stop.getBoundingClientRect().right;
+  await act(() => stop.click());
+  expect(screen.getByRole("button", { name: "Stopping", exact: true }).element()).toBeDisabled();
+  await act(() => vi.advanceTimersByTime(10_000));
+
+  const retry = screen.getByRole("button", { name: "Retry stop" });
+  await expect.element(retry).toBeVisible();
+  expect(retry.element().getBoundingClientRect().right).toBe(rightEdge);
+  expect(
+    screen.getByRole("button", { name: "Expand composer" }).element().getBoundingClientRect().width,
+  ).toBeGreaterThan(100);
+  await screen.rerender(view(false));
+  expect(retry.query()).toBeNull();
+  await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
+  expect(onInterrupt).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a remote stop pending when the mobile composer changes views", async () => {
+  const props = setup();
+  const view = (canInterrupt = true, threadKey = "remote:child") => (
+    <SwitchingStopViews {...props} canInterrupt={canInterrupt} threadKey={threadKey} />
+  );
+  function SwitchingStopViews({
+    threadKey,
+    ...input
+  }: Omit<typeof props, "canInterrupt"> & { threadKey: string; canInterrupt: boolean }) {
+    const [expanded, setExpanded] = useState(false);
+    const stopState = useComposerStopPhase({
+      threadKey,
+      runId: "slow-remote",
+      canOperateThread: input.canOperateThread,
+      canInterrupt: input.canInterrupt,
+    });
+    return (
+      <div style={{ display: "flex", width: "260px", gap: "8px", justifyContent: "space-between" }}>
+        <button type="button" onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Collapse" : "Expand"}
+        </button>
+        {expanded ? (
+          <ComposerPrimaryActions
+            {...input}
+            stopState={stopState}
+            isRunning={input.canInterrupt}
+            canResume
+          />
+        ) : (
+          <CollapsedComposerStopAction
+            canOperateThread={input.canOperateThread}
+            canInterrupt={input.canInterrupt}
+            stopState={stopState}
+            hasSendableContent={false}
+            isEditingQueuedMessage={false}
+            onInterrupt={input.onInterrupt}
+          >
+            <button type="button" onClick={input.onResume}>
+              Resume thread
+            </button>
+          </CollapsedComposerStopAction>
+        )}
+      </div>
+    );
+  }
+  await using screen = await render(view());
+  using _timers = fakeTimers();
+  await act(() =>
+    (
+      screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
+    ).click(),
+  );
+  await act(() => vi.advanceTimersByTime(8_000));
+  await act(() =>
+    (screen.getByRole("button", { name: "Expand" }).element() as HTMLButtonElement).click(),
+  );
+  expect(screen.getByRole("button", { name: "Stop generation" }).query()).toBeNull();
+  expect(screen.getByRole("button", { name: "Stopping" }).element()).toBeDisabled();
+  expect(props.onInterrupt).toHaveBeenCalledTimes(1);
+
+  await act(() => vi.advanceTimersByTime(2_000));
+  await expect.element(screen.getByRole("button", { name: "Retry stop" })).toBeVisible();
+  await act(() =>
+    (screen.getByRole("button", { name: "Collapse" }).element() as HTMLButtonElement).click(),
+  );
+  await expect.element(screen.getByRole("button", { name: "Retry stop" })).toBeVisible();
+
+  await screen.rerender(view(false));
+  const resume = screen
+    .getByRole("button", { name: "Resume thread" })
+    .element() as HTMLButtonElement;
+  await act(() => resume.click());
+  expect(props.onResume).not.toHaveBeenCalled();
+  await act(() => vi.advanceTimersByTime(500));
+  await act(() => resume.click());
+  expect(props.onResume).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(view());
+  await act(() =>
+    (
+      screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
+    ).click(),
+  );
+  expect(screen.getByRole("button", { name: "Stopping" }).element()).toBeDisabled();
+  await screen.rerender(view(true, "different:child"));
+  expect(screen.getByRole("button", { name: "Stop generation" }).element()).toBeEnabled();
 });

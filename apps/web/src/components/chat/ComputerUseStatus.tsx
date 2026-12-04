@@ -5,13 +5,17 @@ import type { EnvironmentId, RunId } from "@t3tools/contracts";
 import { useEnvironment } from "../../state/environments";
 import { useTurnItemDetail } from "../../state/queries";
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
-import { resolveComputerObservationItem } from "@t3tools/client-runtime/work-log/computer-observation-receipt";
+import {
+  isNativeObservationTool,
+  resolveComputerObservationItem,
+} from "@t3tools/client-runtime/work-log/computer-observation-receipt";
 import {
   computerInputState,
   isNativeInputTool,
 } from "@t3tools/client-runtime/work-log/computer-input-receipt";
 import {
   computerUseElapsed,
+  computerUseObservationPhase,
   deriveComputerUseStatus,
 } from "@t3tools/client-runtime/work-log/computer-use-status";
 
@@ -48,12 +52,17 @@ export function ComputerUseStatus({
   });
   const wire = state?.inputItem;
   const row = projection.find((row) => row.item.id === wire?.id);
+  // A settled policy call is shown as-of its receipt, not as an ongoing pause.
+  const needsObservation = Boolean(
+    state && !state.live && wire?.status === "completed" && isNativeObservationTool(wire.toolName),
+  );
   const detail = useTurnItemDetail(
     projectionConfirmed &&
       wire &&
       row &&
-      isNativeInputTool(wire.toolName) &&
-      !["pending", "running", "waiting"].includes(wire.status) &&
+      (needsObservation ||
+        (isNativeInputTool(wire.toolName) &&
+          !["pending", "running", "waiting"].includes(wire.status))) &&
       wire.outputOmitted
       ? {
           environmentId,
@@ -71,6 +80,10 @@ export function ComputerUseStatus({
       ? computerInputState(resolved)
       : state?.input;
   if (!state || !input) return null;
+  const phase =
+    projectionConfirmed && needsObservation && resolved?.type === "dynamic_tool"
+      ? (computerUseObservationPhase(resolved) ?? state.phase)
+      : state.phase;
   const Icon = state.failed ? CircleAlertIcon : MonitorIcon;
   return (
     <div className="chat-composer-lane shrink-0 border-b border-border bg-background py-2">
@@ -85,7 +98,7 @@ export function ComputerUseStatus({
           <Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="truncate font-medium">{state.target ?? "Computer Use"}</span>
           <span className={state.failed ? "text-destructive" : "text-muted-foreground"}>
-            {state.phase}
+            {phase}
           </span>
           <span className="basis-full text-muted-foreground">
             {input.target && input.target !== state.target ? `${input.target} · ` : ""}

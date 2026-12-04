@@ -77,6 +77,7 @@ export function ApprovalActionSummary({
     approval.requestKind === "command" && approval.detail
       ? authoredCodeIntent(approval.detail)
       : undefined;
+  const reason = approval.reason?.trim();
   const Icon = presentation.icon;
   const external = approval.responseCapability === "external";
   const live = approval.responseCapability === "live" || external;
@@ -104,6 +105,12 @@ export function ApprovalActionSummary({
           </span>
         ) : null}
       </div>
+      {reason ? (
+        <div className="text-xs">
+          <p className="font-medium text-foreground">Why this was requested</p>
+          <p className="mt-0.5 whitespace-pre-wrap text-muted-foreground wrap-anywhere">{reason}</p>
+        </div>
+      ) : null}
       <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 text-2xs sm:grid-cols-3">
         <div className="min-w-0">
           <dt className="text-muted-foreground">Destination environment</dt>
@@ -153,7 +160,11 @@ export function ApprovalActionSummary({
         <span className="text-muted-foreground">Execution unconfirmed</span>
         <span className="text-muted-foreground">Verification unconfirmed</span>
       </div>
-      {!live ? (
+      {approval.responseCapability === "live" ? (
+        <p className="text-xs text-muted-foreground">
+          The provider is waiting for a response to this request.
+        </p>
+      ) : !live ? (
         <p role="status" className="text-xs text-muted-foreground">
           Provider process is gone. Interrupt or restart the run to respond.
         </p>

@@ -109,14 +109,9 @@ jobs:
       - name: Install Linux build and browser prerequisites
         if: inputs.runner_backend == 'boat' || vars.MORROWBYTE_CI_BACKEND == 'boat'
         run: |
-          # The Boat image's deprecated PHP PPA is unrelated to these packages.
-          # Remove only that source on the disposable runner before Playwright refreshes apt.
-          if grep -RqsE 'https?://ppa\.launchpad(content)?\.net/ondrej/php/ubuntu([ /]|$)' /etc/apt/sources.list /etc/apt/sources.list.d; then
-            sudo add-apt-repository --remove --no-update --yes ppa:ondrej/php
-          fi
-          sudo apt-get update
-          sudo apt-get install -y libsecret-1-dev pkg-config
-          node apps/server/node_modules/playwright-core/cli.js install-deps chromium
+          bash scripts/morrowbyte/install-ubuntu-ci-deps.sh \
+            --playwright-chromium apps/server/node_modules/playwright-core/cli.js \
+            libsecret-1-dev pkg-config
       - name: Prepare pinned Electron runtime before desktop imports
         run: node apps/desktop/scripts/ensure-electron-runtime.mjs
       - name: Install pinned Chromium for focused renderer gates
@@ -431,12 +426,27 @@ jobs:
         run: node apps/desktop/scripts/ensure-electron-runtime.mjs
       - name: Install native fixture prerequisites
         if: matrix.suite == 'packages'
+        env:
+          BOAT_RUNNER: ${{ inputs.runner_backend == 'boat' || vars.MORROWBYTE_CI_BACKEND == 'boat' }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libsecret-1-dev pkg-config
+          if [[ "$BOAT_RUNNER" == true ]]; then
+            bash scripts/morrowbyte/install-ubuntu-ci-deps.sh build-essential libsecret-1-dev pkg-config
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential libsecret-1-dev pkg-config
+          fi
       - name: Install pinned Chromium for browser tests
         if: matrix.suite == 'web' || startsWith(matrix.suite, 'server-')
-        run: node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+        env:
+          BOAT_RUNNER: ${{ inputs.runner_backend == 'boat' || vars.MORROWBYTE_CI_BACKEND == 'boat' }}
+        run: |
+          cli=apps/server/node_modules/playwright-core/cli.js
+          if [[ "$BOAT_RUNNER" == true ]]; then
+            bash scripts/morrowbyte/install-ubuntu-ci-deps.sh --playwright-chromium "$cli"
+            node "$cli" install --only-shell chromium
+          else
+            node "$cli" install --with-deps --only-shell chromium
+          fi
       - name: Run complete upstream test suite
         env:
           QUALIFICATION_SUITE: ${{ matrix.suite }}

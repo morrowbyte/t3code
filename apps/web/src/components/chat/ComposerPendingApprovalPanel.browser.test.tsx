@@ -40,6 +40,32 @@ function showDetails() {
 }
 
 describe("ComposerPendingApprovalPanel", () => {
+  it("shows why the provider is asking without opening technical details", async () => {
+    const reason = "The build finished. Publish the checked artifacts to the staging registry.";
+    await render({ reason, detail: "bun run publish:staging" });
+
+    const why = [...container.querySelectorAll("p")].find(
+      (element) => element.textContent === reason,
+    );
+    expect(why).toBeDefined();
+    expect(why?.closest("details")).toBeNull();
+    expect(container.querySelector("details")?.open).toBe(false);
+    expect(container.textContent).toContain(
+      "The provider is waiting for a response to this request.",
+    );
+
+    await render({
+      responseCapability: "not_resumable",
+      reason,
+      detail: "bun run publish:staging",
+    });
+    expect(container.textContent).toContain(reason);
+    expect(container.textContent).not.toContain("The provider is waiting for a response");
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+      "Provider process is gone.",
+    );
+  });
+
   it("keeps the complete command readable in provider details", async () => {
     const detail = `bun run release -- ${"x".repeat(500)}\nsecond line`;
     await render({ detail });

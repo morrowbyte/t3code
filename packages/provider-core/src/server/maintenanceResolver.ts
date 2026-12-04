@@ -839,7 +839,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
   if (mise) return mise;
   // After mise: a shim of a Nix-installed mise resolves into the store, yet its installs are writable.
   if (commandPaths.some(isNixStoreCommandPath)) {
-    return manual;
+    return { ...manual, installSource: "nix" } satisfies ProviderMaintenanceCapabilities;
   }
   const macPortsName = yield* resolveMacPortsOwner(context);
   if (macPortsName !== null) {
@@ -1348,6 +1348,7 @@ export function createProviderVersionAdvisory(input: {
       null,
     canUpdate: capabilities.update !== null,
     canInstallVersion: makeTargetedProviderUpdateAction(capabilities, "0.0.0") !== null,
+    ...(capabilities.installSource ? { installSource: capabilities.installSource } : {}),
     checkedAt: input.checkedAt ?? null,
     message: advisory.message,
   };

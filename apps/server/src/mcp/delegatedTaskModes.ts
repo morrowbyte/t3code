@@ -55,10 +55,17 @@ export function resolveRuntimeMode(
   if (supported === undefined || supported.length === 0 || supported.includes(resolved)) {
     return Effect.succeed(resolved);
   }
+  const compatible = supported.filter(
+    (mode) => runtimeModeRank(mode) <= runtimeModeRank(parentMode),
+  );
+  const alternatives =
+    compatible.length === 0
+      ? `No mode offered by this provider fits the parent mode ${parentMode}. Choose a provider that supports ${resolved}.`
+      : `Choose a provider that supports ${resolved}, or explicitly request one of: ${compatible.join(", ")}.`;
   return Effect.fail(
     new OrchestratorMcpFailure({
       code: "invalid_request",
-      message: `Provider ${target?.modelSelection.instanceId} does not offer ${inherited ? "inherited" : "requested"} runtime mode ${resolved}. Choose a provider supporting it or explicitly request one of: ${supported.join(", ")}.`,
+      message: `Provider ${target?.modelSelection.instanceId} does not offer ${inherited ? "inherited" : "requested"} runtime mode ${resolved}. ${alternatives}`,
     }),
   );
 }

@@ -233,3 +233,44 @@ it("shows compatibility in the version popover even when the installed version i
     targetVersion: null,
   });
 });
+
+it("distinguishes upstream Nix advisories, unknown external installs, and existing manual commands", () => {
+  const advisory = {
+    status: "behind_latest" as const,
+    currentVersion: "1.0.0",
+    latestVersion: "2.0.0",
+    updateCommand: null,
+    canUpdate: false,
+    checkedAt: provider.checkedAt,
+    message: null,
+  };
+  expect(
+    getProviderVersionAdvisoryPresentation({ ...advisory, installSource: "nix" }),
+  ).toMatchObject({
+    title: "Managed by Nix",
+    detail: "Upstream v2.0.0 is available. Your Nix inputs may not provide it yet.",
+    updateCommand: null,
+    manualUpdate: {
+      instructions: expect.stringContaining("upgrade the existing Nix profile entry"),
+    },
+  });
+  const external = getProviderVersionAdvisoryPresentation(advisory);
+  expect(external).toMatchObject({
+    title: "Manual update",
+    manualUpdate: { instructions: expect.stringContaining("Refresh provider status") },
+  });
+  const command = "choco upgrade claude-code";
+  const chocolatey = getProviderVersionAdvisoryPresentation({
+    ...advisory,
+    updateCommand: command,
+  });
+  expect(chocolatey?.updateCommand).toBe(command);
+  expect(chocolatey?.manualUpdate).toBeUndefined();
+  const owned = getProviderVersionAdvisoryPresentation({
+    ...advisory,
+    canUpdate: true,
+    updateCommand: "npm install -g fixture@latest",
+  });
+  expect(owned?.title).toBe("Update available");
+  expect(owned?.manualUpdate).toBeUndefined();
+});

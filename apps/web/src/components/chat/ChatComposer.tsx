@@ -234,7 +234,11 @@ import {
   ComposerQueuedAttachmentRow,
   ComposerRestingImagePreviews,
 } from "./ComposerAttachmentStrip";
-import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
+import {
+  CollapsedComposerStopAction,
+  ComposerPrimaryActions,
+  useComposerStopPhase,
+} from "./ComposerPrimaryActions";
 import { VoiceDictationControl } from "../../voice/VoiceDictationControl";
 import { PendingAnswerDictationControl } from "../../voice/PendingAnswerDictationControl";
 import {
@@ -3459,6 +3463,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     void onInterrupt();
   };
   const handleInterruptPrimaryActionStable = useStableCallback(handleInterruptPrimaryAction);
+  // Mobile expand/collapse unmounts the current button, not its in-flight request.
+  const composerStopState = useComposerStopPhase({
+    threadKey: JSON.stringify([environmentId, activeThreadId]),
+    runId: activeThread?.runtime?.activeRunId ?? null,
+    canOperateThread,
+    canInterrupt,
+  });
   const scheduleComposerCollapseCheck = () => {
     if (!isMobileViewport || mobileComposerExpandInFlightRef.current) {
       return;
@@ -4224,7 +4235,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   key={`${environmentId}:${activeThreadId ?? "new"}`}
                   canOperateThread={canOperateThread}
                   canInterrupt={canInterrupt}
-                  runId={activeThread?.runtime?.activeRunId ?? null}
+                  stopState={composerStopState}
                   hasSendableContent={
                     composerSendState.hasSendableContent || showPlanFollowUpPrompt
                   }
@@ -4527,7 +4538,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   <ComposerFooterPrimaryActions
                     showPlanFollowUpPrompt={showPlanFollowUpPrompt}
                     promptHasText={prompt.trim().length > 0 || voiceInputActive}
-                    // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
                     compact={isComposerPrimaryActionsCompact}
                     canOperateThread={canOperateThread}
@@ -4538,7 +4548,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       !(props.sideChatAvailable === true && parseSideChatCommand(prompt) !== null)
                     }
                     canInterrupt={canInterrupt}
-                    runId={activeThread?.runtime?.activeRunId ?? null}
+                    stopState={composerStopState}
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
                     alternateShortcutLabel={shortcutLabelForCommand(
