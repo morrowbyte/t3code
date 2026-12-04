@@ -118,6 +118,7 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
 
   const normalize = (value: string) => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
   let active = 0;
+  let deliberateSelection = false;
   let managing = false;
   let finished = false;
   let data: PickerData | undefined;
@@ -170,16 +171,18 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
     if (managing || row.linked) {
       finish({ action: managing ? "remove" : "fill", index: row.index });
     } else {
+      deliberateSelection = true;
       reviewing = row;
       syncReview();
       fillOnce.focus();
     }
   };
-  const highlight = (index: number, scroll: boolean) => {
+  const highlight = (index: number, scroll: boolean, userNavigated = false) => {
     options.children[active]?.setAttribute("aria-selected", "false");
     active = index;
     const element = options.children[active];
     if (element) {
+      if (userNavigated) deliberateSelection = true;
       element.setAttribute("aria-selected", "true");
       search.setAttribute("aria-activedescendant", element.id);
       if (scroll) element.scrollIntoView({ block: "nearest" });
@@ -191,6 +194,7 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
   };
   const resetSearch = () => {
     search.value = "";
+    deliberateSelection = false;
     render();
     search.focus();
   };
@@ -281,7 +285,7 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
       action.textContent = managing ? "Remove link" : row.linked ? "Fill ↵" : "Choose ↵";
       label.append(title, vault);
       option.append(icon, label, action);
-      option.addEventListener("pointermove", () => highlight(i, false));
+      option.addEventListener("pointermove", () => highlight(i, false, true));
       option.addEventListener("pointerdown", (event) => event.preventDefault());
       option.addEventListener("click", () => select(i));
       fragment.append(option);
@@ -289,9 +293,13 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
     options.replaceChildren(fragment);
     options.scrollTop = 0;
     const next = keepIndex === undefined ? 0 : visible.findIndex((row) => row.index === keepIndex);
+    if (next < 0) deliberateSelection = false;
     highlight(Math.max(0, next), next > 0);
   };
-  search.addEventListener("input", () => render());
+  search.addEventListener("input", () => {
+    deliberateSelection = false;
+    render();
+  });
   document.addEventListener("keydown", (event) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
@@ -312,6 +320,7 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
       event.preventDefault();
       highlight(
         Math.max(0, Math.min(visible.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))),
+        true,
         true,
       );
     } else if (event.key === "Enter") {
@@ -337,7 +346,8 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
   return {
     promise,
     load(next: PickerData) {
-      const keepIndex = visible[active]?.index;
+      // A linked preview row is only the default until the catalog can rank the query.
+      const keepIndex = deliberateSelection ? visible[active]?.index : undefined;
       data = next;
       indexed = next.items
         .map((row, index) => ({

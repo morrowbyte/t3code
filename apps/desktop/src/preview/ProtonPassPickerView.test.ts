@@ -148,3 +148,43 @@ it("does not mistake an unavailable catalog for an empty vault and keeps private
   resume.click();
   await expect(picker.promise).resolves.toEqual({ action: "resume" });
 });
+
+it.each([false, true])(
+  "ranks the finished catalog without overriding deliberate navigation (%s)",
+  async (navigated) => {
+    const viewDocument = new DOMParser().parseFromString(protonPassPickerHtml, "text/html");
+    document.body.replaceChildren(...viewDocument.body.childNodes);
+    const picker = runProtonPassPickerView("https://example.test", false, false);
+    const linked = [
+      { title: "GitHub Archive", vault: "Personal", linked: true },
+      { title: "GitHub Staging", vault: "Personal", linked: true },
+    ];
+    picker.load({ items: linked, message: "", searchingVaults: true });
+    const search = document.querySelector<HTMLInputElement>("#search")!;
+    search.value = "github";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    const key = (key: string) =>
+      search.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: () => {},
+    });
+    if (navigated) key("ArrowDown");
+    picker.load({
+      items: [...linked, { title: "GitHub", vault: "Personal", linked: false }],
+      message: "",
+    });
+    const highlighted = document.getElementById(search.getAttribute("aria-activedescendant")!);
+    expect(highlighted?.querySelector(".row-title")?.textContent).toBe(
+      navigated ? "GitHub Staging" : "GitHub",
+    );
+    key("Enter");
+    if (!navigated) {
+      expect(document.querySelector("#review-title")?.textContent).toBe("GitHub");
+      document.querySelector<HTMLButtonElement>("#fill-once")!.click();
+    }
+    await expect(picker.promise).resolves.toEqual(
+      navigated ? { action: "fill", index: 1 } : { action: "fill-once", index: 2 },
+    );
+  },
+);
