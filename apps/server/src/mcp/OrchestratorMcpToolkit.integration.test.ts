@@ -472,6 +472,8 @@ const delegatedResult = "Delegated API boundary inspected.";
 const cancellationPrompt = "Remain active until the parent cancels this delegated task.";
 const queuedFollowupPrompt = "Complete the queued follow-up and return the final result.";
 const queuedFollowupResult = "Queued delegated follow-up completed.";
+const partialFollowupResult =
+  "Fieldnotes draft and publish logic passed simulated DOM checks. The local HTTP socket was blocked, so the real browser keyboard, cross-tab behavior, and 390px mobile layout still need verification.";
 const decodeThreadRead = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
 const longFollowupResult = "Long delegated follow-up line. ".repeat(1_500);
 
@@ -5621,6 +5623,7 @@ describe("orchestrator MCP toolkit", () => {
 
   it.live.each([
     { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
+    { label: "partial", result: partialFollowupResult, latestSummary: partialFollowupResult },
     { label: "identical", result: delegatedResult, latestSummary: null },
     { label: "emoji", result: "😀", latestSummary: "😀" },
     { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
