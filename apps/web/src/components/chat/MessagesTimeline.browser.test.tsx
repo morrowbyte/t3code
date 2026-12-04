@@ -1986,6 +1986,33 @@ const SENDER_THREAD_ID = ThreadId.make("thread-sender");
 const AGENT_MESSAGE = "Review finished\n\nThe migration drops the index before backfilling it.";
 
 describe("MessagesTimeline agent messages", () => {
+  it("distinguishes a partial delegate report from a finished turn without a report", async () => {
+    using _state = setup();
+    const delegation = (id: string, result: string) =>
+      ({
+        id,
+        kind: "agent-send",
+        createdAt: CREATED_AT,
+        projectedItem: v2Item("subagent", {
+          id,
+          origin: "app_owned",
+          childThreadId: ThreadId.make(`child-${id}`),
+          subagentId: NodeId.make(id),
+          title: `Review ${id}`,
+          prompt: `Review ${id}`,
+          result,
+          delegationMessage: { messageId: MessageId.make(id), firstParagraph: `Review ${id}` },
+        }),
+      }) as Entry;
+    await using screen = await renderTimeline([
+      delegation("partial", "Code is ready for review; the browser test is still open."),
+      delegation("empty", "Child task completed without an assistant result."),
+    ]);
+    await expect.poll(() => screen.text()).toContain("Bericht verfügbar");
+    expect(screen.text()).toContain("Abgeschlossen");
+    expect(screen.text()).not.toContain("Ergebnis verfügbar");
+  });
+
   it("bounds a long collapsed task preview and reveals its intact details on demand", async () => {
     using _state = setup();
     const opening = "Beendete Gespräche und Transkripte wieder öffnen.";

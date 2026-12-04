@@ -14,11 +14,16 @@ export function delegatedTaskStatus(input: {
   readonly status: OrchestrationV2TurnItemStatus;
   readonly result: string | null;
 }) {
-  const result = input.result?.trim();
+  const report = input.result
+    ?.trim()
+    .replace(/^Requested model [^\r\n]+; the provider reported running [^\r\n]+\.\r?\n\r?\n/u, "");
+  // A settled delegate can have a real report, a partial report, or only a
+  // transport fallback. The parent still owns acceptance of the original task.
   const resultReady =
     input.status === "completed" &&
-    Boolean(result) &&
-    !/^Child task ended with status\b/iu.test(result!);
+    report !== undefined &&
+    report.length > 0 &&
+    !/^Child task (?:ended with status\b|completed without an assistant result\.$)/iu.test(report);
   const labels: Record<OrchestrationV2TurnItemStatus, string> = {
     idle: "Inaktiv",
     pending: "In Warteschlange",
@@ -30,7 +35,7 @@ export function delegatedTaskStatus(input: {
     interrupted: "Unterbrochen",
   };
   return {
-    label: resultReady ? "Ergebnis verfügbar" : labels[input.status],
+    label: resultReady ? "Bericht verfügbar" : labels[input.status],
     resultReady,
     failed: input.status === "failed",
   };

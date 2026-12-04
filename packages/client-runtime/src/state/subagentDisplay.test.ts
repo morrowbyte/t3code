@@ -51,13 +51,23 @@ it.each([
   ["completed", null, "Abgeschlossen"],
   ["completed", "  ", "Abgeschlossen"],
   ["completed", "Child task ended with status completed", "Abgeschlossen"],
-  ["completed", "The comparison is ready.", "Ergebnis verfügbar"],
+  ["completed", "Child task completed without an assistant result.", "Abgeschlossen"],
+  [
+    "completed",
+    "Requested model x; the provider reported running y.\n\nChild task completed without an assistant result.",
+    "Abgeschlossen",
+  ],
+  ["completed", "The comparison is ready.", "Bericht verfügbar"],
+  ["completed", "Code is ready for review; the browser test is still open.", "Bericht verfügbar"],
   ["failed", "The subprocess failed.", "Fehlgeschlagen"],
   ["cancelled", null, "Gestoppt"],
   ["interrupted", null, "Unterbrochen"],
   ["idle", null, "Inaktiv"],
 ] as const)("shows %s with result %s as %s", (status, result, label) => {
-  expect(delegatedTaskStatus({ status, result }).label).toBe(label);
+  expect(delegatedTaskStatus({ status, result })).toMatchObject({
+    label,
+    resultReady: label === "Bericht verfügbar",
+  });
 });
 
 describe("subagentCardDetail", () => {
