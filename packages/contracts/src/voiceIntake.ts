@@ -65,6 +65,7 @@ export const VoiceIntakeIntent = Schema.Struct({
   // Keep the existing head for persisted receipts; retain bounded subsequent constraints.
   queuedSteers: Schema.optionalKey(Schema.Array(PendingSteer).check(Schema.isMaxLength(31))),
   status: Schema.String,
+  resumable: Schema.optionalKey(Schema.Boolean),
   result: Schema.NullOr(Text),
 });
 export type VoiceIntakeIntent = typeof VoiceIntakeIntent.Type;
@@ -73,6 +74,7 @@ const KnownIntent = Schema.Struct({
   request: Text,
   provisional: Schema.Boolean,
   status: Schema.String,
+  resumable: Schema.optionalKey(Schema.Boolean),
   result: Schema.NullOr(Text),
   sources: Schema.Array(
     Schema.Struct({
@@ -144,6 +146,7 @@ export const VoiceIntakeDecision = Schema.Struct({
         readOnly: Schema.Boolean,
       }),
       Schema.Struct({ type: Schema.Literal("confirm"), intentId: Id, sources: DecisionSources }),
+      Schema.Struct({ type: Schema.Literal("resume"), intentId: Id, sources: DecisionSources }),
       Schema.Struct({ type: Schema.Literal("reference"), intentId: Id }),
       Schema.Struct({ type: Schema.Literal("defer"), reason: Text }),
       Schema.Struct({ type: Schema.Literal("opt_out") }),

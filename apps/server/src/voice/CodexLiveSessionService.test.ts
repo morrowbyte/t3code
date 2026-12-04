@@ -2502,8 +2502,25 @@ it.effect.each([false, true])(
           "planner-turn-completed-before-native-error",
         );
         const completedBeforeFailure = `durable-run-${sends}`;
-        durableProjection = makeReadyProjection(completedBeforeFailure, sends);
-        const deliveredBeforeFailure = waitForFinalDelivery(`final-${completedBeforeFailure}`);
+        const blockedText =
+          "The search UI is implemented. Its keyboard test failed, so it is not ready to ship.";
+        durableProjection = makeRunProjection(completedBeforeFailure, "running", blockedText);
+        durableProjection = {
+          ...durableProjection,
+          subagents: durableProjection.subagents.map((task) => ({ ...task, status: "failed" })),
+        };
+        const blockedStatus = decodeJson(
+          yield* controlWork!({
+            plannerNativeThreadId: "planner-native-2",
+            plannerTurnId: "status-blocked-before-native-error",
+            callId: "status-blocked-before-native-error",
+            action: "status",
+            runId: completedBeforeFailure,
+          }),
+        ) as { tasks: Array<{ resultReady: boolean; blockedReport: string }> };
+        assert.include(blockedStatus.tasks[0]!, { resultReady: false, blockedReport: blockedText });
+        // Status already has a canonical partial report, not a finished task or a missing result.
+        const blockedBeforeFailure = waitForDelivery(`final-${completedBeforeFailure}`);
         yield* Queue.offer(
           t3EventQueues.get("run.updated")!,
           eventFor({
@@ -2514,7 +2531,19 @@ it.effect.each([false, true])(
             payload: durableProjection.runs[0]!,
           } as never),
         );
-        yield* Effect.promise(() => deliveredBeforeFailure);
+        yield* Effect.promise(() => blockedBeforeFailure);
+        assert.isTrue(
+          contexts.some(
+            ({ plannerNativeThreadId, text }) =>
+              plannerNativeThreadId === "planner-native-2" &&
+              text.includes('"type":"background_task_blocked_report"') &&
+              text.includes('"resultReady":false') &&
+              text.includes('"unfinishedChildStatuses":["failed"]') &&
+              text.includes(blockedText),
+          ),
+          "a completed provider turn relays an authentic blocker as context, not a finished result",
+        );
+        assert.isFalse(contexts.some(({ text }) => text === blockedText));
         yield* Effect.promise(() => completedSubscriptions);
         readbackSubscribed = undefined;
         const failureCleanup = new Promise<void>((resolve) => {
@@ -2630,8 +2659,8 @@ it.effect.each([false, true])(
         assert.equal(sends, 7);
         assert.equal(
           appendAttempts,
-          attemptsBeforeFinal + 3,
-          "a native failure committed during principal lookup prevents native output",
+          attemptsBeforeFinal + 2,
+          "the blocked report is context, and a native failure during principal lookup prevents native final output",
         );
         const refusedReceipt = yield* sql<{ receipt_json: string }>`
           SELECT receipt_json FROM codex_live_voice_intents

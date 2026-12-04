@@ -39,10 +39,10 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..c298ffe7808c421c29e16f1e2ba8510f
          request.on("redirect", (statusCode, method, redirectUrl) => {
              // no way to modify request options, abort old and make a new one
 diff --git a/out/providers/GitHubProvider.js b/out/providers/GitHubProvider.js
-index e768d24e7a957caf32a4b8ca6c68cb50eb5865ee..708a1fa7d740192944f04259cde6d6bf79d58c53 100644
+index e768d24..058fa87 100644
 --- a/out/providers/GitHubProvider.js
 +++ b/out/providers/GitHubProvider.js
-@@ -107,6 +107,32 @@ class GitHubProvider extends BaseGitHubProvider {
+@@ -107,15 +107,41 @@ class GitHubProvider extends BaseGitHubProvider {
          catch (e) {
              throw (0, builder_util_runtime_1.newError)(`Cannot parse releases feed: ${e.stack || e.message},\nXML:\n${feedXml}`, "ERR_UPDATER_INVALID_RELEASE_FEED");
          }
@@ -75,7 +75,58 @@ index e768d24e7a957caf32a4b8ca6c68cb50eb5865ee..708a1fa7d740192944f04259cde6d6bf
          if (tag == null) {
              throw (0, builder_util_runtime_1.newError)(`No published versions on GitHub`, "ERR_UPDATER_NO_PUBLISHED_VERSIONS");
          }
-@@ -144,6 +170,14 @@ class GitHubProvider extends BaseGitHubProvider {
+         let rawData;
+         let channelFile = "";
+         let channelFileUrl = "";
+-        const fetchData = async (channelName) => {
++        const fetchData = async (channelName, releaseTag = tag) => {
+             channelFile = (0, util_1.getChannelFilename)(channelName);
+-            channelFileUrl = (0, util_1.newUrlFromBase)(this.getBaseDownloadPath(String(tag), channelFile), this.baseUrl);
++            channelFileUrl = (0, util_1.newUrlFromBase)(this.getBaseDownloadPath(String(releaseTag), channelFile), this.baseUrl);
+             const requestOptions = this.createRequestOptions(channelFileUrl);
+             try {
+                 return (await this.executor.request(requestOptions, cancellationToken));
+@@ -135,15 +161,50 @@ class GitHubProvider extends BaseGitHubProvider {
+             rawData = await fetchData(channel);
+         }
+         catch (e) {
+-            if (this.updater.allowPrerelease) {
+-                // Allow fallback to `latest.yml`
++            if (!this.updater.allowPrerelease) {
++                throw e;
++            }
++            try {
++                // Preserve upstream's same-tag fallback to latest.yml.
+                 rawData = await fetchData(this.getDefaultChannelName());
+             }
+-            else {
+-                throw e;
++            catch (fallbackError) {
++                if (this.runtimeOptions.platform !== "win32" ||
++                    this.updater.channel !== "nightly" ||
++                    e.code !== "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND" ||
++                    fallbackError.code !== "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND") {
++                    throw fallbackError;
++                }
++                // During a Linux-first release the newer tag exists before its Windows assets.
++                // Only a published, compatible Windows nightly at or above the installed version is eligible.
++                const manifestAsset = (0, util_1.getChannelFilename)(this.getCustomChannelName("nightly"));
++                const prior = await this.getLatestChannelRelease("nightly", cancellationToken, release =>
++                    semver.lt(release.tag_name, tag) &&
++                        semver.gte(release.tag_name, this.updater.currentVersion) &&
++                        Array.isArray(release.assets) &&
++                        release.assets.some(asset => asset != null && asset.name === manifestAsset) &&
++                        release.assets.some(asset => asset != null && typeof asset.name === "string" && /\.exe$/i.test(asset.name)));
++                if (prior === null) {
++                    throw e;
++                }
++                rawData = await fetchData(this.getCustomChannelName("nightly"), prior.tag_name);
++                const manifest = (0, Provider_1.parseUpdateInfo)(rawData, channelFile, channelFileUrl);
++                if (!semver.eq(manifest.version, prior.tag_name)) {
++                    throw (0, builder_util_runtime_1.newError)(`Windows nightly manifest does not match ${prior.tag_name}`, "ERR_UPDATER_INVALID_RELEASE_FEED");
++                }
++                apiRelease = prior;
++                tag = prior.tag_name;
              }
          }
          const result = (0, Provider_1.parseUpdateInfo)(rawData, channelFile, channelFileUrl);
@@ -90,7 +141,7 @@ index e768d24e7a957caf32a4b8ca6c68cb50eb5865ee..708a1fa7d740192944f04259cde6d6bf
          if (result.releaseName == null) {
              result.releaseName = latestRelease.elementValueOrEmpty("title");
          }
-@@ -155,6 +189,42 @@ class GitHubProvider extends BaseGitHubProvider {
+@@ -155,6 +216,42 @@ class GitHubProvider extends BaseGitHubProvider {
              ...result,
          };
      }
@@ -107,7 +158,7 @@ index e768d24e7a957caf32a4b8ca6c68cb50eb5865ee..708a1fa7d740192944f04259cde6d6bf
 +            return null;
 +        }
 +    }
-+    async getLatestChannelRelease(channel, cancellationToken) {
++    async getLatestChannelRelease(channel, cancellationToken, accepts = () => true) {
 +        for (let page = 1; page <= 5; page++) {
 +            const url = new url_1.URL(`${this.computeGithubBasePath(`/repos/${this.options.owner}/${this.options.repo}/releases`)}?per_page=100&page=${page}`, this.baseApiUrl);
 +            const rawData = await this.httpRequest(url, { Accept: "application/vnd.github+json" }, cancellationToken);
@@ -120,7 +171,7 @@ index e768d24e7a957caf32a4b8ca6c68cb50eb5865ee..708a1fa7d740192944f04259cde6d6bf
 +                    continue;
 +                }
 +                const releaseChannel = semver.prerelease(release.tag_name);
-+                if (releaseChannel !== null && releaseChannel[0] === channel) {
++                if (releaseChannel !== null && releaseChannel[0] === channel && accepts(release)) {
 +                    return release;
 +                }
 +            }

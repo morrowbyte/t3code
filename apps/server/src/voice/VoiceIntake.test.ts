@@ -70,6 +70,7 @@ const setup = (
   let current = true;
   let completed = false;
   let status: string | undefined;
+  const resumed: Array<{ intentId: string; runId: string; quotes: string[] }> = [];
   let beforeSteer: Effect.Effect<boolean> | undefined;
   let beforeConfirm: Effect.Effect<void> | undefined;
   let stopId: string | null | undefined = null;
@@ -108,9 +109,19 @@ const setup = (
         completed
           ? { ...intent, status: "completed", result: "Existing public result." }
           : status
-            ? { ...intent, status }
+            ? { ...intent, status, resumable: status === "interrupted" }
             : intent,
       ),
+    resume: (intent, _requestId, sources) =>
+      Effect.sync(() => {
+        resumed.push({
+          intentId: intent.id,
+          runId: intent.runId,
+          quotes: sources.map((part) => part.quote),
+        });
+        status = "running";
+        return { ...intent, runId: "run:resumed", status, resumable: false, result: null };
+      }),
     steer: (intent, message, requestId, _readOnly, context) =>
       Effect.gen(function* () {
         attemptedSteerKeys.push(requestId);
@@ -158,6 +169,7 @@ const setup = (
     },
     steered,
     confirmed,
+    resumed,
     attemptedSteerKeys,
     setCurrent: (value: boolean) => {
       current = value;
@@ -2592,4 +2604,95 @@ it.effect(
         ["Change ", "port."],
       );
     }),
+);
+
+it.effect("continues an exact unfinished voice intent once after explicit final speech", () =>
+  Effect.gen(function* () {
+    const start = "Please fix the checkout button.";
+    const resume = "Mach weiter.";
+    const test = setup((snapshot) =>
+      Effect.succeed({
+        requestId: snapshot.requestId,
+        actions: snapshot.intents.length
+          ? [
+              {
+                type: "resume" as const,
+                intentId: snapshot.intents[0]!.id,
+                sources: [source(resume, "resume", snapshot.segments.at(-1)!.revision)],
+              },
+            ]
+          : [
+              {
+                type: "new" as const,
+                projectId: null,
+                request: start,
+                readOnly: false,
+                sources: [source(start)],
+              },
+            ],
+      }),
+    );
+    yield* test.engine.observe(transcript(start, 1, true));
+    yield* test.engine.processLatest();
+    const [original] = test.admitted;
+    assert.isDefined(original);
+    test.setStatus("interrupted");
+    yield* test.engine.observe(transcript(resume, 1, false, "resume"));
+    yield* test.engine.processLatest();
+    assert.deepEqual(test.resumed, []);
+    yield* test.engine.observe(transcript(resume, 2, true, "resume"));
+    yield* test.engine.processLatest();
+    assert.deepEqual(test.resumed, [
+      { intentId: original!.id, runId: original!.runId, quotes: [resume] },
+    ]);
+    // More ASR revisions or calls while the same work runs cannot duplicate admission.
+    yield* test.engine.observe(transcript(resume, 3, true, "resume"));
+    yield* test.engine.processLatest();
+    assert.lengthOf(test.resumed, 1);
+    assert.lengthOf(test.admitted, 1);
+    const [intent] = (yield* test.engine.state).intents;
+    assert.equal(intent?.id, original!.id);
+    assert.equal(intent?.threadId, original!.threadId);
+    assert.equal(intent?.runId, "run:resumed");
+  }),
+);
+
+it.effect("cannot resume an explicitly stopped, cancelled or completed voice intent", () =>
+  Effect.gen(function* () {
+    const start = "Fix the checkout button.";
+    const resume = "Mach weiter.";
+    for (const blocked of ["stop", "cancelled", "completed"] as const) {
+      const test = setup((snapshot) =>
+        Effect.succeed({
+          requestId: snapshot.requestId,
+          actions: snapshot.intents.length
+            ? [
+                {
+                  type: "resume" as const,
+                  intentId: snapshot.intents[0]!.id,
+                  sources: [source(resume, "resume")],
+                },
+              ]
+            : [
+                {
+                  type: "new" as const,
+                  projectId: null,
+                  request: start,
+                  readOnly: false,
+                  sources: [source(start)],
+                },
+              ],
+        }),
+      );
+      yield* test.engine.observe(transcript(start, 1, true));
+      yield* test.engine.processLatest();
+      const marker = blocked === "stop" ? "stop:explicit" : null;
+      test.setStopId(marker);
+      test.setStatus(blocked === "stop" ? "interrupted" : blocked);
+      yield* test.engine.observe(transcript(resume, 1, true, "resume"), marker);
+      yield* test.engine.processLatest();
+      assert.deepEqual(test.resumed, [], blocked);
+      assert.lengthOf(test.admitted, 1);
+    }
+  }),
 );
