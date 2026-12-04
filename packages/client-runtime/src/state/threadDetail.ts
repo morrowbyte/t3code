@@ -316,26 +316,28 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // Streamed assistant and reasoning text replaces an item several times a
   // second. Readers of the thread's structure (runs, requests, which items
   // exist and their status) keep the previous value through those updates.
+  const sourcesByThreadStructure = new WeakMap<
+    EnvironmentThreadStructure,
+    WeakRef<OrchestrationV2ThreadProjection>
+  >();
   const quietThreadAtomFamily = Atom.family((key: string) => {
-    let previousProjection: OrchestrationV2ThreadProjection | null = null;
-    let previous: EnvironmentThreadStructure | null = null;
-    return Atom.make((get) => {
+    return Atom.make((get): EnvironmentThreadStructure | null => {
       const next = get(threadAtomFamily(key));
-      if (next === null) {
-        previousProjection = null;
-        previous = null;
-      } else if (
-        previousProjection === null ||
-        !sameThreadStructure(previousProjection, next.projection)
-      ) {
-        previous = {
-          environmentId: next.environmentId,
-          projection: toThreadStructure(next.projection),
-        };
-      }
-      // Comparing the latest projection lets consecutive replacements bypass history scans.
-      previousProjection = next?.projection ?? null;
-      return previous;
+      if (next === null) return null;
+      const previous = Option.getOrNull(get.self<EnvironmentThreadStructure | null>());
+      const previousProjection =
+        previous === null ? undefined : sourcesByThreadStructure.get(previous)?.deref();
+      const current =
+        previousProjection !== undefined && sameThreadStructure(previousProjection, next.projection)
+          ? previous!
+          : {
+              environmentId: next.environmentId,
+              projection: toThreadStructure(next.projection),
+            };
+      // The mounted atom owns its current returned structure. Do not hold a second strong
+      // snapshot in the family closure after the registry disposes a reader.
+      sourcesByThreadStructure.set(current, new WeakRef(next.projection));
+      return current;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-quiet-thread:${key}`));
   });
 

@@ -19,26 +19,26 @@ interface MarkdownRendererOptions {
   readonly urlTransform: MarkdownUrlTransform;
 }
 
-// Elements are immutable, so a remount (a thread switch, a row scrolled back into view)
-// reuses one instead of parsing again. Parsing is most of the cost of rendering markdown.
-// An element and the hast it keeps hold about 20 bytes per source character, so ~10 MB.
+// Parsing is most of the cost of rendering markdown. Reuse prepared trees across mounts
+// rather than React elements: development JSX elements carry their owner fiber and can keep
+// the previous conversation alive. The same text budget bounds prepared tree memory.
 const MAX_CACHED_CHARS = 500_000;
-const rendered = new Map<string, ReactElement>();
+const prepared = new Map<string, Root>();
 let cachedChars = 0;
 let nextRendererId = 0;
 
-// A short block still holds a whole element tree.
+// A short block still holds a whole syntax tree.
 const ENTRY_OVERHEAD_CHARS = 200;
 const entrySize = (key: string) => key.length + ENTRY_OVERHEAD_CHARS;
 
-function remember(key: string, element: ReactElement) {
+function remember(key: string, tree: Root) {
   // One huge message would otherwise evict everything else.
   if (entrySize(key) > MAX_CACHED_CHARS / 4) return;
-  rendered.set(key, element);
+  prepared.set(key, tree);
   cachedChars += entrySize(key);
-  for (const oldest of rendered.keys()) {
+  for (const oldest of prepared.keys()) {
     if (cachedChars <= MAX_CACHED_CHARS) break;
-    rendered.delete(oldest);
+    prepared.delete(oldest);
     cachedChars -= entrySize(oldest);
   }
 }
@@ -82,19 +82,23 @@ export function createMarkdownRenderer({
     }
   };
 
+  // A committed render promotes its prepared tree; uncommitted trees are held only while
+  // their rendered element is reachable so streamed prefixes never grow the global cache.
+  const uncommitted = new WeakMap<ReactElement, { key: string; tree: Root }>();
   const render = (text: string): ReactElement => {
     const key = keyPrefix + text;
-    const cached = rendered.get(key);
-    if (cached !== undefined) {
+    let tree = prepared.get(key);
+    const cached = tree !== undefined;
+    if (tree !== undefined) {
       // Refresh its place in the eviction order.
-      rendered.delete(key);
-      rendered.set(key, cached);
-      return cached;
+      prepared.delete(key);
+      prepared.set(key, tree);
+    } else {
+      const file = new VFile(text);
+      tree = processor.runSync(processor.parse(file), file) as Root;
+      prepare(tree);
     }
-    const file = new VFile(text);
-    const tree = processor.runSync(processor.parse(file), file) as Root;
-    prepare(tree);
-    return toJsxRuntime(tree, {
+    const element = toJsxRuntime(tree, {
       Fragment,
       components,
       ignoreInvalidStyle: true,
@@ -103,12 +107,15 @@ export function createMarkdownRenderer({
       passKeys: true,
       passNode: true,
     });
+    if (!cached) uncommitted.set(element, { key, tree });
+    return element;
   };
 
   return Object.assign(render, {
     remember(text: string, element: ReactElement) {
       const key = keyPrefix + text;
-      if (!rendered.has(key)) remember(key, element);
+      const candidate = uncommitted.get(element);
+      if (candidate?.key === key && !prepared.has(key)) remember(key, candidate.tree);
     },
   });
 }

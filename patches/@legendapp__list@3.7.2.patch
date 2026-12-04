@@ -78,3 +78,61 @@ index 9ebfddc183a9b202d35c990a387c9b628feeb185..c414a49e866ecab1393645101fb67d55
    var _a3, _b, _c;
    const state = ctx.state;
    const { idsInView, positions, props } = state;
+diff --git a/react.d.ts b/react.d.ts
+index 358fcd7..a5b2d71 100644
+--- a/react.d.ts
++++ b/react.d.ts
+@@ -241,6 +241,11 @@ interface LegendListSpecificProps<ItemT, TItemType extends string | undefined> {
+     ItemSeparatorComponent?: React.ComponentType<{
+         leadingItem: ItemT;
+     }>;
++    /**
++     * Reuse measurement snapshots across unmounts, which can retain render inputs.
++     * Current-list measurement stays enabled. Defaults to true.
++     */
++    cacheItemSizesAcrossMounts?: boolean;
+     /**
+      * When true, the list initializes scrolled to the last item.
+      * Overrides `initialScrollIndex` and `initialScrollOffset` when data is available.
+diff --git a/react.js b/react.js
+index 5155454..658d8fe 100644
+--- a/react.js
++++ b/react.js
+@@ -9125,6 +9125,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     data: dataProp = [],
+     dataKey,
+     dataVersion,
++    cacheItemSizesAcrossMounts = true,
+     drawDistance = 250,
+     contentInsetEndAdjustment,
+     estimatedItemSize = 100,
+@@ -9286,7 +9287,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   const hasExternalScroll = useWindowScrollResolved || scrollElementResolved !== void 0;
+   const refState = React3.useRef(void 0);
+   const sizeCacheOwnerRef = React3.useRef(void 0);
+-  sizeCacheOwnerRef.current = props.ItemSeparatorComponent ? void 0 : keyExtractorProp != null ? keyExtractorProp : dataProp;
++  sizeCacheOwnerRef.current = !cacheItemSizesAcrossMounts || props.ItemSeparatorComponent ? void 0 : keyExtractorProp != null ? keyExtractorProp : dataProp;
+   const hasOverrideItemLayout = !!overrideItemLayout;
+   const prevHasOverrideItemLayout = React3.useRef(hasOverrideItemLayout);
+   if (!refState.current) {
+diff --git a/react.mjs b/react.mjs
+index ce08abe..3660876 100644
+--- a/react.mjs
++++ b/react.mjs
+@@ -9104,6 +9104,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     data: dataProp = [],
+     dataKey,
+     dataVersion,
++    cacheItemSizesAcrossMounts = true,
+     drawDistance = 250,
+     contentInsetEndAdjustment,
+     estimatedItemSize = 100,
+@@ -9265,7 +9266,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   const hasExternalScroll = useWindowScrollResolved || scrollElementResolved !== void 0;
+   const refState = useRef(void 0);
+   const sizeCacheOwnerRef = useRef(void 0);
+-  sizeCacheOwnerRef.current = props.ItemSeparatorComponent ? void 0 : keyExtractorProp != null ? keyExtractorProp : dataProp;
++  sizeCacheOwnerRef.current = !cacheItemSizesAcrossMounts || props.ItemSeparatorComponent ? void 0 : keyExtractorProp != null ? keyExtractorProp : dataProp;
+   const hasOverrideItemLayout = !!overrideItemLayout;
+   const prevHasOverrideItemLayout = useRef(hasOverrideItemLayout);
+   if (!refState.current) {

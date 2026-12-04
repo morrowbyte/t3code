@@ -1704,6 +1704,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 data={rows}
                 extraData={listExtraData}
                 keyExtractor={keyExtractor}
+                // Saved size inputs include live handlers; they must not own an old conversation.
+                cacheItemSizesAcrossMounts={false}
                 getItemType={getItemType}
                 renderItem={renderItem}
                 estimatedItemSize={90}

@@ -48,7 +48,9 @@ describe("createMarkdownRenderer", () => {
     const element = render(source);
     expect(renderToStaticMarkup(element)).toBe(expected);
     render.remember(source, element);
-    expect(render(source)).toBe(element);
+    const remount = render(source);
+    expect(remount).not.toBe(element);
+    expect(renderToStaticMarkup(remount)).toBe(expected);
   });
 
   it("renders what react-markdown renders while a reply streams through the incremental parser", () => {
@@ -78,11 +80,29 @@ describe("createMarkdownRenderer", () => {
     }
   });
 
-  it("keeps cached messages when one far larger than the cache is rendered", () => {
-    const element = render("Kept *message*");
-    render.remember("Kept *message*", element);
+  it("reuses prepared markdown, not owner-bound elements, across mounts and oversized messages", () => {
+    let parseRuns = 0;
+    const cachedRender = createMarkdownRenderer({
+      remarkPlugins: [
+        ...CHAT_MARKDOWN_REMARK_PLUGINS,
+        () => () => {
+          parseRuns += 1;
+        },
+      ],
+      rehypePlugins: CHAT_MARKDOWN_REHYPE_PLUGINS,
+      components: {},
+      urlTransform,
+    });
+    const text = "Kept *message*";
+    const element = cachedRender(text);
+    expect(parseRuns).toBe(1);
+    cachedRender.remember(text, element);
     const large = "x".repeat(600_000);
-    render.remember(large, render(large));
-    expect(render("Kept *message*")).toBe(element);
+    cachedRender.remember(large, cachedRender(large));
+    expect(parseRuns).toBe(2);
+    const remount = cachedRender(text);
+    expect(remount).not.toBe(element);
+    expect(renderToStaticMarkup(remount)).toBe(renderToStaticMarkup(element));
+    expect(parseRuns).toBe(2);
   });
 });

@@ -17,6 +17,29 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { BOAT_SIZE_LABELS, boatRuntimeLabel, selectThreadBoats } from "./threadDetailsBoat";
 
+// The read may outlive its panel. Its promise must not keep that panel's render scope alive.
+function attachBoatRead<A>(
+  promise: Promise<A>,
+  onSuccess: (response: A) => void,
+  onFailure: () => void,
+): () => void {
+  let receiver: { onSuccess: (response: A) => void; onFailure: () => void } | undefined = {
+    onSuccess,
+    onFailure,
+  };
+  void promise.then(
+    (response) => {
+      receiver?.onSuccess(response);
+    },
+    () => {
+      receiver?.onFailure();
+    },
+  );
+  return () => {
+    receiver = undefined;
+  };
+}
+
 export function ThreadDetailsBoat({
   environmentId,
   projectId,
@@ -61,39 +84,34 @@ export function ThreadDetailsBoat({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Read external Boat state on mount, refresh and reconnection; discard replies from old connections.
   useEffect(() => {
     if (!allowed || !connected) return;
-    let active = true;
-    void refresh(environmentId, projectId).then(
+    return attachBoatRead(
+      refresh(environmentId, projectId),
       (response) => {
-        if (active)
-          setResult((previous) => ({
-            queryKey,
-            connection,
-            connectionState,
-            revision,
-            state:
-              response._tag === "Success"
-                ? response.value
-                : previous?.queryKey === queryKey
-                  ? previous.state
-                  : null,
-            failed: response._tag !== "Success",
-          }));
+        setResult((previous) => ({
+          queryKey,
+          connection,
+          connectionState,
+          revision,
+          state:
+            response._tag === "Success"
+              ? response.value
+              : previous?.queryKey === queryKey
+                ? previous.state
+                : null,
+          failed: response._tag !== "Success",
+        }));
       },
       () => {
-        if (active)
-          setResult((previous) => ({
-            queryKey,
-            connection,
-            connectionState,
-            revision,
-            state: previous?.queryKey === queryKey ? previous.state : null,
-            failed: true,
-          }));
+        setResult((previous) => ({
+          queryKey,
+          connection,
+          connectionState,
+          revision,
+          state: previous?.queryKey === queryKey ? previous.state : null,
+          failed: true,
+        }));
       },
     );
-    return () => {
-      active = false;
-    };
   }, [
     allowed,
     connected,
