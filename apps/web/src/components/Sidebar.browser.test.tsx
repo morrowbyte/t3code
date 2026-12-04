@@ -1,6 +1,7 @@
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import * as shelfHooks from "../state/olderSettledShelf";
+import * as searchHooks from "../state/queries";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -36,6 +37,7 @@ vi.mock(import("../state/olderSettledShelf"), async (original) => {
   return { ...actual, useOlderSettledShelf: vi.fn(actual.useOlderSettledShelf) };
 });
 vi.mock("../state/entities", { spy: true });
+vi.mock("../state/queries", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
@@ -355,4 +357,165 @@ describe("sidebar settled pagination", () => {
     await act(() => moreButton.click());
     expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(loadedRows);
   });
+});
+
+describe("sidebar thread search feedback", () => {
+  it.each([16, 20])(
+    "distinguishes partial failure and preserves keyboard focus at %dpx",
+    async (fontSize) => {
+      using stack = new DisposableStack();
+      const style = document.createElement("style");
+      style.textContent = appCss;
+      document.head.append(style);
+      stack.defer(() => style.remove());
+      const previousFont = document.documentElement.style.fontSize;
+      document.documentElement.style.fontSize = `${fontSize}px`;
+      stack.defer(() => {
+        document.documentElement.style.fontSize = previousFont;
+      });
+      const retryFailed = vi.fn();
+      const activeProject = project("search-fixture");
+      const result = { ...threadShell(activeProject.id, 0), title: "Needle thread" };
+      const snapshot = {
+        matches: [],
+        query: "",
+        isPending: true,
+        failedEnvironmentCount: 0,
+        retryFailed,
+      };
+      using _search = vi
+        .spyOn(searchHooks, "useThreadSearch")
+        .mockImplementation(() => ({ ...snapshot }));
+      vi.mocked(useProjects).mockReturnValue([activeProject]);
+      vi.mocked(useQuietThreadShells).mockReturnValue([]);
+      vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+      const reveal = { observedKey: null, pendingKey: null };
+      const tree = () => (
+        <div style={{ width: 256, height: 600, display: "flex" }}>
+          <SidebarProvider style={{ width: 256, height: 600 }}>
+            <Sidebar routeReveal={reveal} />
+          </SidebarProvider>
+        </div>
+      );
+      await using screen = await render(tree());
+      const input = screen.getByRole("combobox", { name: "Search threads" });
+      await userEvent.fill(input, "needle");
+      await expect.element(screen.getByText("Searching thread messages…")).toBeVisible();
+
+      snapshot.isPending = false;
+      snapshot.failedEnvironmentCount = 1;
+      await screen.rerender(tree());
+      const warning = screen.getByText("One machine couldn’t finish searching.");
+      await expect.element(warning).toBeVisible();
+      await expect.element(screen.getByText("No threads found")).not.toBeInTheDocument();
+
+      vi.mocked(useQuietThreadShells).mockReturnValue([result]);
+      await screen.rerender(tree());
+      await expect.element(screen.getByRole("option", { name: /Needle thread/ })).toBeVisible();
+      await expect.element(warning).toBeVisible();
+
+      const retry = screen.getByRole("button", { name: "Retry", exact: true });
+      const warningRect = warning.element().getBoundingClientRect();
+      const retryRect = retry.element().getBoundingClientRect();
+      expect(retryRect.height).toBeGreaterThanOrEqual(32);
+      expect(
+        Math.max(warningRect.right, retryRect.right) - Math.min(warningRect.left, retryRect.left),
+      ).toBeLessThan(256);
+      (retry.element() as HTMLButtonElement).focus();
+      await userEvent.keyboard("{Enter}");
+      expect(retryFailed).toHaveBeenCalledOnce();
+      await expect.element(input).toHaveFocus();
+      await expect.element(input).toHaveValue("needle");
+
+      vi.mocked(useQuietThreadShells).mockReturnValue([]);
+      snapshot.failedEnvironmentCount = 0;
+      await screen.rerender(tree());
+      await expect.element(warning).not.toBeInTheDocument();
+      await expect.element(screen.getByText("No threads found")).toBeVisible();
+    },
+  );
+});
+
+it("does not retarget Enter when the explicitly highlighted search result disappears", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const previousFont = document.documentElement.style.fontSize;
+  document.documentElement.style.fontSize = "20px";
+  stack.defer(() => {
+    document.documentElement.style.fontSize = previousFont;
+  });
+  const activeProject = project("selection-fixture");
+  const threads = Array.from({ length: 20 }, (_, index) => ({
+    ...threadShell(activeProject.id, index),
+    title: `Needle ${String(index).padStart(2, "0")}`,
+  }));
+  using _search = vi.spyOn(searchHooks, "useThreadSearch").mockReturnValue({
+    matches: [],
+    query: "",
+    isPending: false,
+    failedEnvironmentCount: 0,
+    retryFailed: vi.fn(),
+  });
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+  vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+  const reveal = { observedKey: null, pendingKey: null };
+  const tree = () => (
+    <div style={{ width: 256, height: 360, display: "flex" }}>
+      <SidebarProvider style={{ width: 256, height: 360 }}>
+        <Sidebar routeReveal={reveal} />
+      </SidebarProvider>
+    </div>
+  );
+  await using screen = await render(tree());
+  const input = screen.getByRole("combobox", { name: "Search threads" });
+  await userEvent.fill(input, "needle");
+  const list = screen.getByRole("listbox", { name: "Thread search results" });
+  const viewport = list.element().closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+  viewport.style.height = "160px";
+  viewport.style.maxHeight = "160px";
+  const selected = () => {
+    const id = input.element().getAttribute("aria-activedescendant");
+    return id ? document.getElementById(id) : null;
+  };
+  const options = () => [...list.element().querySelectorAll('[role="option"]')];
+  expect(options()).toHaveLength(20);
+  expect(selected()).toBe(options()[0]);
+  for (let index = 0; index < 12; index += 1) await userEvent.keyboard("{ArrowDown}");
+  const old = selected()!;
+  expect(old).toBe(options()[12]);
+  expect(viewport.scrollTop).toBeGreaterThan(0);
+  expect(old.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+    viewport.getBoundingClientRect().bottom + 1,
+  );
+  const targetThread = threads.find((thread) =>
+    old.getAttribute("aria-label")?.includes(thread.title),
+  )!;
+  const remaining = threads.filter((thread) => thread !== targetThread);
+  vi.mocked(useQuietThreadShells).mockReturnValue(remaining);
+  await screen.rerender(tree());
+
+  const lostSelection = screen.getByText("That thread is no longer in these results.");
+  await expect.element(lostSelection).toBeVisible();
+  expect(input.element().hasAttribute("aria-activedescendant")).toBe(false);
+  expect(list.element().querySelector('[aria-selected="true"]')).toBeNull();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(input).toHaveValue("needle");
+  await expect.element(input).toHaveFocus();
+  await userEvent.keyboard("{ArrowUp}");
+  expect(selected()).toBe(options().at(-1));
+  await expect.element(lostSelection).not.toBeInTheDocument();
+
+  const last = selected()!;
+  vi.mocked(useQuietThreadShells).mockReturnValue(
+    remaining.filter((thread) => !last.getAttribute("aria-label")?.includes(thread.title)),
+  );
+  await screen.rerender(tree());
+  expect(selected()).toBeNull();
+  await userEvent.keyboard("{ArrowDown}");
+  expect(selected()).toBe(options()[0]);
+  await expect.element(input).toHaveFocus();
 });

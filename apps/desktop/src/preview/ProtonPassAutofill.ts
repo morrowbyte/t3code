@@ -131,6 +131,47 @@ export function makeAutofill(provider: ProtonPassProvider, store: BindingStore) 
     )
       throw new AutofillUnavailable();
   };
+  const fillSelected = async (
+    target: AutofillTarget,
+    reference: ProtonLoginReference,
+    mode: "linked" | "once",
+    confirmedHttpOrigin?: string,
+  ) => {
+    if (busy) throw new AutofillUnavailable();
+    busy = true;
+    try {
+      check(target);
+      if (needsAutofillHttpConfirmation(target.origin) && confirmedHttpOrigin !== target.origin)
+        throw new AutofillUnavailable();
+      if (mode === "linked") {
+        const linked = (await store.read()).some(
+          (entry) =>
+            entry.partition === target.partition &&
+            entry.origin === target.origin &&
+            entry.itemId === reference.itemId &&
+            entry.shareId === reference.shareId,
+        );
+        if (!linked) throw new AutofillUnavailable();
+      }
+      check(target);
+      await target.enterPrivate();
+      check(target);
+      const release = target.holdPrivate();
+      try {
+        await target.assertPrivate();
+        const credentials = await provider.credentials(reference, async () => {
+          check(target);
+          await target.assertPrivate();
+        });
+        check(target);
+        await target.fill(credentials.username, credentials.password);
+      } finally {
+        release();
+      }
+    } finally {
+      busy = false;
+    }
+  };
   return {
     async linked(target: AutofillTarget) {
       check(target);
@@ -203,43 +244,15 @@ export function makeAutofill(provider: ProtonPassProvider, store: BindingStore) 
         busy = false;
       }
     },
-    async fill(
+    fill(target: AutofillTarget, reference: ProtonLoginReference, confirmedHttpOrigin?: string) {
+      return fillSelected(target, reference, "linked", confirmedHttpOrigin);
+    },
+    fillOnce(
       target: AutofillTarget,
       reference: ProtonLoginReference,
       confirmedHttpOrigin?: string,
     ) {
-      if (busy) throw new AutofillUnavailable();
-      busy = true;
-      try {
-        check(target);
-        if (needsAutofillHttpConfirmation(target.origin) && confirmedHttpOrigin !== target.origin)
-          throw new AutofillUnavailable();
-        const linked = (await store.read()).some(
-          (entry) =>
-            entry.partition === target.partition &&
-            entry.origin === target.origin &&
-            entry.itemId === reference.itemId &&
-            entry.shareId === reference.shareId,
-        );
-        if (!linked) throw new AutofillUnavailable();
-        check(target);
-        await target.enterPrivate();
-        check(target);
-        const release = target.holdPrivate();
-        try {
-          await target.assertPrivate();
-          const credentials = await provider.credentials(reference, async () => {
-            check(target);
-            await target.assertPrivate();
-          });
-          check(target);
-          await target.fill(credentials.username, credentials.password);
-        } finally {
-          release();
-        }
-      } finally {
-        busy = false;
-      }
+      return fillSelected(target, reference, "once", confirmedHttpOrigin);
     },
   };
 }

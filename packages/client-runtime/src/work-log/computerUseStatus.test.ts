@@ -371,11 +371,25 @@ describe("deriveComputerUseStatus", () => {
     ).toBeNull();
   });
 
+  it.each([
+    [{ include_image: true }, "Requesting screen capture"],
+    [{ include_image: false }, "Requesting desktop observation"],
+    [{}, "Requesting desktop observation"],
+    [{ include_image: "true" }, "Requesting desktop observation"],
+  ] as const)(
+    "only reports a screen capture request when the native input requests an image (%j)",
+    (input, phase) => {
+      expect(
+        derive([tool({ toolName: "mcp__weasel_desktop__desktop_observe", input })])?.phase,
+      ).toBe(phase);
+    },
+  );
+
   it("uses native operation names without trusting same-name tools from another server", () => {
     const native = (toolName: string) =>
       tool({ toolName, toolSurface: undefined, toolSource: undefined });
     expect(derive([native("mcp__weasel_desktop__desktop_observe")])?.phase).toBe(
-      "Requesting screen capture",
+      "Requesting desktop observation",
     );
     expect(derive([native("weasel_desktop.desktop_semantic_direct")])?.phase).toBe(
       "Reading accessibility",

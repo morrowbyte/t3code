@@ -36,8 +36,18 @@ function runningPhase(item: ComputerTool) {
   if (item.status === "pending") return "Waiting to start";
   if (item.status === "waiting") return "Waiting for tool";
   switch (nativeOperation(item.toolName)) {
-    case "observe":
-      return "Requesting screen capture";
+    case "observe": {
+      // The projection may omit input or request observation without an image.
+      // Neither confirms a capture. Only an explicit image request gets the more specific label.
+      const input = item.input;
+      return input !== null &&
+        typeof input === "object" &&
+        !Array.isArray(input) &&
+        "include_image" in input &&
+        input.include_image === true
+        ? "Requesting screen capture"
+        : "Requesting desktop observation";
+    }
     case "semantic":
     case "semantic_direct":
       return "Reading accessibility";
@@ -239,25 +249,8 @@ export function deriveComputerUseStatus({
       action: null,
     };
   if (latest !== lastComputer) return null;
-  const receipt = computerObservationReceipt(lastComputer);
-  if (receipt) {
-    const outcome =
-      lastComputer.status === "failed"
-        ? "Tool failed"
-        : lastComputer.status === "cancelled" || lastComputer.status === "interrupted"
-          ? "Tool stopped"
-          : null;
-    const phase = outcome
-      ? `${outcome} · observation policy unconfirmed`
-      : receipt.kind === "unconfirmed"
-        ? "Observation policy unconfirmed"
-        : receipt.mode === "disabled"
-          ? "Observation disabled at this call"
-          : receipt.active
-            ? "Observation allowed; reading at this call"
-            : "Observation allowed; idle at this call";
-    return present(lastComputer, lastComputer, phase, false);
-  }
+  const observationPhase = computerUseObservationPhase(lastComputer);
+  if (observationPhase) return present(lastComputer, lastComputer, observationPhase, false);
   const phase =
     lastComputer.status === "failed"
       ? "Tool failed"
@@ -265,6 +258,26 @@ export function deriveComputerUseStatus({
         ? "Tool stopped"
         : "Tool finished";
   return present(lastComputer, lastComputer, phase, false);
+}
+
+export function computerUseObservationPhase(item: ComputerTool): string | null {
+  const receipt = computerObservationReceipt(item);
+  if (!receipt) return null;
+  const outcome =
+    item.status === "failed"
+      ? "Tool failed"
+      : item.status === "cancelled" || item.status === "interrupted"
+        ? "Tool stopped"
+        : null;
+  return outcome
+    ? `${outcome} · observation policy unconfirmed`
+    : receipt.kind === "unconfirmed"
+      ? "Observation policy unconfirmed"
+      : receipt.mode === "disabled"
+        ? "Observation disabled at this call"
+        : receipt.active
+          ? "Observation allowed; reading at this call"
+          : "Observation allowed; idle at this call";
 }
 
 export function computerUseProjectionItems(
