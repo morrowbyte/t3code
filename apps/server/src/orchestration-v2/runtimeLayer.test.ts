@@ -12440,7 +12440,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (
 });
 
 it.layer(layerTest)("usage-limit recovery", (it) => {
-  it.effect.each(["interrupted", "usage_limit"] as const)(
+  it.effect.each(["interrupted", "usage_limit", "voice-interrupted"] as const)(
     "manually resumes an %s run ahead of its queued message only once",
     (reason) =>
       Effect.gen(function* () {
@@ -12505,7 +12505,10 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
               type: "run.updated",
               threadId,
               occurredAt: now,
-              payload: { ...queued, queueHeld: true },
+              payload:
+                reason === "voice-interrupted"
+                  ? { ...queued, status: "cancelled", completedAt: now }
+                  : { ...queued, queueHeld: true },
             },
             {
               id: EventId.make(`manual-resume:stop:${reason}`),
@@ -12514,7 +12517,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
               occurredAt: now,
               payload: {
                 ...source,
-                status: reason === "interrupted" ? "interrupted" : "failed",
+                status: reason === "usage_limit" ? "failed" : "interrupted",
                 completedAt: now,
               },
             },
@@ -12581,38 +12584,37 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           createdBy: "user" as const,
           creationSource: "web" as const,
         });
+        const voiceResume = (suffix: string) => ({
+          ...resume(suffix),
+          creationSource: "voice" as const,
+          voiceIntakeSourceThreadId: threadId,
+          voiceIntakeSource: {
+            leaseId: "test-lease",
+            generation: 1,
+            intentId: "test-intent",
+            provisional: false,
+            stopId: null,
+            sources: [
+              {
+                segmentId: "segment",
+                revision: 1,
+                start: 0,
+                end: 11,
+                quote: "mach weiter",
+                stopId: null,
+              },
+            ],
+          },
+        });
+        const voiceOptions = {
+          voiceIntakeCommitGuard: {
+            semaphore: yield* Semaphore.make(1),
+            isCurrent: () => true,
+          },
+        };
         if (reason === "interrupted") {
           const outcome = yield* orchestrator
-            .dispatch(
-              {
-                ...resume("voice-with-competing-queue"),
-                creationSource: "voice",
-                voiceIntakeSourceThreadId: threadId,
-                voiceIntakeSource: {
-                  leaseId: "test-lease",
-                  generation: 1,
-                  intentId: "test-intent",
-                  provisional: false,
-                  stopId: null,
-                  sources: [
-                    {
-                      segmentId: "segment",
-                      revision: 1,
-                      start: 0,
-                      end: 11,
-                      quote: "mach weiter",
-                      stopId: null,
-                    },
-                  ],
-                },
-              },
-              {
-                voiceIntakeCommitGuard: {
-                  semaphore: yield* Semaphore.make(1),
-                  isCurrent: () => true,
-                },
-              },
-            )
+            .dispatch(voiceResume("voice-with-competing-queue"), voiceOptions)
             .pipe(Effect.result);
           assert.equal(
             outcome._tag,
@@ -12621,10 +12623,34 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           );
           assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
         }
-        yield* orchestrator.dispatch(resume("first"));
+        if (reason === "voice-interrupted") {
+          const receipt = yield* orchestrator.dispatch(voiceResume("first"), voiceOptions);
+          assert.isTrue(
+            receipt.storedEvents.some(
+              ({ event }) =>
+                event.type === "run.created" &&
+                event.threadId === threadId &&
+                event.payload.manualContinuationOfRunId === source.id,
+            ),
+            "the receipt links the exact original run, which the voice intake uses to rebind the same intent",
+          );
+          const duplicate = yield* orchestrator
+            .dispatch(voiceResume("duplicate"), voiceOptions)
+            .pipe(Effect.result);
+          assert.equal(
+            duplicate._tag,
+            "Failure",
+            "a fresh command key cannot resume the same old run twice",
+          );
+        } else {
+          yield* orchestrator.dispatch(resume("first"));
+        }
         const after = yield* orchestrator.getThreadProjection(threadId);
         assert.lengthOf(after.runs, 3);
-        assert.equal(after.runs[1]?.status, "queued");
+        assert.equal(
+          after.runs[1]?.status,
+          reason === "voice-interrupted" ? "cancelled" : "queued",
+        );
         assert.equal(after.runs[2]?.status, "starting");
         assert.equal(after.runs[2]?.manualContinuationOfRunId, source.id);
         const resumeMessage = after.messages.find(
