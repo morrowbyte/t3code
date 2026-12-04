@@ -1,5 +1,5 @@
-name: Morrowbyte local source check
-run-name: Full source qualification ${{ inputs.source_sha }}
+name: "Crew Release Preflight: Typechecks, Lint & Tests"
+run-name: Crew Release Preflight for ${{ inputs.source_sha }}
 
 on:
   workflow_dispatch:
