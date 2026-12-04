@@ -12581,6 +12581,46 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           createdBy: "user" as const,
           creationSource: "web" as const,
         });
+        if (reason === "interrupted") {
+          const outcome = yield* orchestrator
+            .dispatch(
+              {
+                ...resume("voice-with-competing-queue"),
+                creationSource: "voice",
+                voiceIntakeSourceThreadId: threadId,
+                voiceIntakeSource: {
+                  leaseId: "test-lease",
+                  generation: 1,
+                  intentId: "test-intent",
+                  provisional: false,
+                  stopId: null,
+                  sources: [
+                    {
+                      segmentId: "segment",
+                      revision: 1,
+                      start: 0,
+                      end: 11,
+                      quote: "mach weiter",
+                      stopId: null,
+                    },
+                  ],
+                },
+              },
+              {
+                voiceIntakeCommitGuard: {
+                  semaphore: yield* Semaphore.make(1),
+                  isCurrent: () => true,
+                },
+              },
+            )
+            .pipe(Effect.result);
+          assert.equal(
+            outcome._tag,
+            "Failure",
+            "voice continuation cannot start alongside a competing queue",
+          );
+          assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+        }
         yield* orchestrator.dispatch(resume("first"));
         const after = yield* orchestrator.getThreadProjection(threadId);
         assert.lengthOf(after.runs, 3);

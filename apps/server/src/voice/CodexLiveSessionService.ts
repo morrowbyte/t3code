@@ -61,6 +61,10 @@ import * as ConversationWorkCoordinator from "../orchestration-v2/ConversationWo
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as CodexLiveEventHub from "./CodexLiveEventHub.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import { isVoiceWorkActive, voiceRunStatus } from "./voiceWorkStatus.ts";
 import { voiceAnswerParagraphs } from "./voiceAnswerParagraphs.ts";
@@ -2972,6 +2976,23 @@ export const layer: Layer.Layer<
           // locator. Keep actual child task IDs for isolated/provisional work.
           const isMainIntent = (intent: VoiceIntakeIntent) =>
             intent.threadId === row.thread_id && intent.taskId === intent.id;
+          const canResume = (intent: VoiceIntakeIntent, projection: ReadbackProjection) => {
+            if (
+              !isMainIntent(intent) ||
+              intent.provisional ||
+              !intent.claimedSources.length ||
+              projection.thread.deletedAt !== null ||
+              projection.thread.archivedAt !== null ||
+              intent.claimedSources.some(
+                (part) => part.stopId !== (projection.thread.voiceIntakeStopId ?? null),
+              ) ||
+              projection.runs.some((run) => isVoiceWorkActive(run.status)) ||
+              projection.runtimeRequests.some((request) => request.status === "pending")
+            )
+              return false;
+            const source = latestExecutedRun(projection.runs);
+            return source?.id === intent.runId && source.status === "interrupted";
+          };
           const read = (intent: VoiceIntakeIntent) =>
             (isMainIntent(intent)
               ? threads.getThreadRecords(ThreadId.make(row.thread_id), readbackFields).pipe(
@@ -3027,12 +3048,14 @@ export const layer: Layer.Layer<
                   runId: run.id,
                   projectId: projection.thread.projectId,
                   status: run.status,
+                  resumable: canResume(intent, projection),
                   result: result.type === "ready" ? result.text.slice(0, 8_000) : null,
                 };
               }),
               Effect.orElseSucceed(() => ({
                 ...intent,
                 status: "unavailable" as const,
+                resumable: false,
                 result: null,
               })),
             );
@@ -3212,6 +3235,58 @@ export const layer: Layer.Layer<
               };
             }),
             read,
+            resume: (intent, requestId, sources) =>
+              leaseLocks.withLock(
+                leaseKey(row.lease_id, row.generation),
+                Effect.gen(function* () {
+                  if (!(yield* current) || !(yield* engine.validateSources(sources)))
+                    return undefined;
+                  const projection = yield* threads.getThreadRecords(
+                    ThreadId.make(row.thread_id),
+                    readbackFields,
+                  );
+                  if (!canResume(intent, projection) || !sources.length) return undefined;
+                  // Use the same exact-run continuation as the composer. Never start a
+                  // replacement thread or route generic "continue" to an unrelated run.
+                  const admitted = yield* threads.dispatch(
+                    {
+                      type: "message.dispatch",
+                      threadId: projection.thread.id,
+                      commandId: CommandId.make(`command:intake-resume:${requestId}`),
+                      messageId: MessageId.make(`message:intake-resume:${requestId}`),
+                      text: "",
+                      attachments: [],
+                      createdBy: "user",
+                      creationSource: "voice",
+                      dispatchMode: { type: "start_immediately" },
+                      manualContinuationOfRunId: RunId.make(intent.runId),
+                      voiceIntakeSource: {
+                        leaseId: row.lease_id,
+                        generation: row.generation,
+                        intentId: intent.id,
+                        provisional: false,
+                        sources,
+                        stopId: sources[0]!.stopId,
+                      },
+                      voiceIntakeSourceThreadId: projection.thread.id,
+                    },
+                    commitOptions(sources),
+                  );
+                  const created = admitted.storedEvents.find(
+                    ({ event }) =>
+                      event.type === "run.created" &&
+                      event.threadId === projection.thread.id &&
+                      event.payload.manualContinuationOfRunId === intent.runId,
+                  )?.event;
+                  if (created?.type !== "run.created") return undefined;
+                  return yield* read({
+                    ...intent,
+                    runId: created.payload.id,
+                    resumable: false,
+                    result: null,
+                  });
+                }),
+              ),
             steer: (intent, _message, requestId, readOnly, previewContext) =>
               leaseLocks.withLock(
                 leaseKey(row.lease_id, row.generation),

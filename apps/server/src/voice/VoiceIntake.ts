@@ -40,6 +40,11 @@ export interface VoiceIntakeDependencies {
     readOnly: boolean,
     previewContext?: string | null,
   ) => Effect.Effect<{ readonly intent: VoiceIntakeIntent; readonly delivered: boolean }, Error>;
+  readonly resume?: (
+    intent: VoiceIntakeIntent,
+    requestId: string,
+    sources: ReadonlyArray<VoiceIntakeSource>,
+  ) => Effect.Effect<VoiceIntakeIntent | undefined, Error>;
   readonly confirm: (intent: VoiceIntakeIntent) => Effect.Effect<void, Error>;
   readonly store: (intent: VoiceIntakeIntent) => Effect.Effect<void, Error>;
 }
@@ -479,6 +484,7 @@ export function makeVoiceIntake(input: VoiceIntakeDependencies) {
           id: intent.id,
           provisional: intent.provisional,
           status: intent.status,
+          resumable: input.resume !== undefined && intent.resumable === true,
           request: intent.request.slice(0, 200),
           sources: [
             ...new Map(
@@ -690,7 +696,8 @@ export function makeVoiceIntake(input: VoiceIntakeDependencies) {
       );
       // ASR finality is not authorization. Only preliminary research needs the
       // provisional read-only policy; a complete authorized mutation starts now.
-      const provisional = partial && action.type !== "confirm" && action.readOnly;
+      const provisional =
+        partial && action.type !== "confirm" && action.type !== "resume" && action.readOnly;
       if (provisional && input.provisionalAllowed === false) {
         reason = "provisional_unavailable";
         continue;
@@ -738,7 +745,46 @@ export function makeVoiceIntake(input: VoiceIntakeDependencies) {
         reportRejection("source_revised", index, action);
         continue;
       }
-      if (action.type === "confirm") {
+      if (action.type === "resume") {
+        if (!owner || !input.resume || partial) {
+          reason = "awaiting_final_intent";
+          continue;
+        }
+        const current = yield* input.read(owner);
+        if (
+          current.resumable !== true ||
+          current.runId !== owner.runId ||
+          current.provisional ||
+          (current.status !== "interrupted" && current.status !== "failed") ||
+          !snapshot.intents.some((intent) => intent.id === current.id && intent.resumable) ||
+          current.claimedSources.some((source) => source.stopId !== currentStopId) ||
+          sources.some((source) =>
+            current.claimedSources.some((claim) => overlap(source, claim)),
+          ) ||
+          !currentSources(sources)
+        ) {
+          reason = "resume_unavailable";
+          noticeVersion = snapshot.version;
+          continue;
+        }
+        if (current.claimedSources.length + sources.length > 128) {
+          reason = "intake_capacity";
+          continue;
+        }
+        const resumed = yield* input.resume(current, `${snapshot.requestId}:${index}`, sources);
+        if (!resumed) {
+          reason = "resume_unavailable";
+          noticeVersion = snapshot.version;
+          continue;
+        }
+        yield* persist({
+          ...resumed,
+          sources: [...current.sources, ...sources].slice(-8),
+          claimedSources: [...current.claimedSources, ...sources],
+        });
+        noticeVersion = snapshot.version;
+        reason = null;
+      } else if (action.type === "confirm") {
         if (!owner || partial) {
           reason = "awaiting_final_intent";
           continue;

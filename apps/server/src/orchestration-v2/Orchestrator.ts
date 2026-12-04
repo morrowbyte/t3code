@@ -7268,6 +7268,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         source === undefined ||
         (source.status !== "interrupted" &&
           !(source.status === "failed" && limited?.class === "usage_limit")) ||
+        (command.voiceIntakeSource !== undefined &&
+          (source.status !== "interrupted" ||
+            projection.runs.some((run) => isActiveRun(run) || run.status === "queued"))) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
