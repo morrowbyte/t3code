@@ -74,7 +74,11 @@ function fixture(rows: TestRow[]) {
   const parent = {
     children: rows,
     ownerDocument: { defaultView: { matchMedia: () => media } },
+    hidden: false,
     getBoundingClientRect: () => ({ top: 0 }),
+    getClientRects() {
+      return this.hidden ? [] : [this.getBoundingClientRect()];
+    },
     append(node: TestRow) {
       parent.children.push(node);
       node.remove.mockImplementation(() => {
@@ -635,6 +639,26 @@ describe("sidebar list motion", () => {
     motion.update(true);
     expect(removed!.clones).toHaveLength(1);
     expect(rest.every((row) => row.animations.length === 1)).toBe(true);
+  });
+
+  it("rebaselines silently after a hidden list becomes visible", () => {
+    const a = new TestRow("a");
+    const b = new TestRow("b");
+    const { motion, layout, parent } = fixture([a, b]);
+    motion.update(true);
+    parent.hidden = true;
+    layout([b, a]);
+    motion.update(true);
+    expect(a.animate).not.toHaveBeenCalled();
+    expect(b.animate).not.toHaveBeenCalled();
+    parent.hidden = false;
+    motion.update(true);
+    expect(a.animate).not.toHaveBeenCalled();
+    expect(b.animate).not.toHaveBeenCalled();
+    layout([a, b]);
+    motion.update(true);
+    expectMove(a, 83);
+    expectMove(b, -83);
   });
 
   it("respects reduced motion while keeping the next baseline fresh", () => {
