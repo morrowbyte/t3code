@@ -30,6 +30,7 @@ import { useRemoteConnections } from "../../state/use-remote-environment-registr
 import { ConnectionEnvironmentRow } from "../connection/ConnectionEnvironmentRow";
 import { EnvironmentRoutesSection } from "./EnvironmentRoutesSection";
 import { EnvironmentLinearSettings } from "./EnvironmentLinearSettings";
+import { EnvironmentProviderVersion } from "./EnvironmentProviderVersion";
 import { OutdatedServerUpdateSection } from "./OutdatedServerUpdateSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { SettingsScreen } from "./components/SettingsScreen";
@@ -346,14 +347,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                               {provider.displayName ?? provider.driver}
                             </Text>
                           </View>
-                          <Text className="text-sm text-foreground-muted">
-                            {provider.installed
-                              ? (provider.version ?? "Version unknown")
-                              : "Not installed"}
-                            {provider.versionAdvisory?.latestVersion
-                              ? ` · Latest ${provider.versionAdvisory.latestVersion}`
-                              : ""}
-                          </Text>
+                          <EnvironmentProviderVersion provider={provider} />
                           {provider.updateState && provider.updateState.status !== "idle" ? (
                             <Text
                               selectable
@@ -375,12 +369,6 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                           {provider.unavailableReason || provider.message ? (
                             <Text selectable className="text-sm text-foreground-muted">
                               {provider.unavailableReason ?? provider.message}
-                            </Text>
-                          ) : null}
-                          {provider.versionAdvisory?.status === "behind_latest" &&
-                          !provider.versionAdvisory.canUpdate ? (
-                            <Text className="text-sm text-foreground-muted">
-                              Update this provider on the environment's machine.
                             </Text>
                           ) : null}
                         </View>

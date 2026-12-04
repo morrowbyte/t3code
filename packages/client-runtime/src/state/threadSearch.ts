@@ -9,7 +9,7 @@ import {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import {
   foldSearchQuery,
   messageSearchTokens,
@@ -52,6 +52,7 @@ export interface EnvironmentThreadSearchMatch extends OrchestrationThreadSearchM
 export interface ThreadSearchResultsState {
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   readonly isLoading: boolean;
+  readonly failedEnvironmentCount: number;
   /** Rows of matching older settled threads, which shells that omit them do not hold. */
   readonly rows: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
@@ -117,41 +118,50 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
   readonly olderSettledBefore?: (environmentId: EnvironmentId) => Atom.Atom<string | null>;
   readonly labelPrefix: string;
 }) {
-  const results = Atom.family((key: string) =>
-    Atom.make((get): ThreadSearchResultsState => {
+  const searches = Atom.family((key: string) =>
+    Atom.make((get) => {
       const parsedKey = parseThreadSearchKey(key);
-      if (Option.isNone(parsedKey)) {
-        return { matches: [], isLoading: false, rows: EMPTY_SEARCH_ROWS };
-      }
+      if (Option.isNone(parsedKey)) return [];
 
       const [environmentIds, query, scope = {}] = parsedKey.value;
       // The server needs a word of three or more letters to match messages.
       const searchMessages =
         scope.titlesOnly !== true && messageSearchTokens(query).long.length > 0;
-      const matches: EnvironmentThreadSearchMatch[] = [];
-      const rows: Array<ThreadSearchResultsState["rows"][number]> = [];
-      let isLoading = false;
-
-      for (const environmentId of environmentIds) {
+      return environmentIds.flatMap((environmentId) => {
         const before = options.olderSettledBefore
           ? get(options.olderSettledBefore(environmentId))
           : null;
-        if (!searchMessages && before === null) continue;
+        if (!searchMessages && before === null) return [];
         const label = scope.environmentLabels?.[environmentId];
-        const result = get(
-          options.getSearchAtom(environmentId, {
-            query,
-            ...(before === null
-              ? {}
-              : {
-                  olderSettledBefore: before,
-                  ...(scope.projectIds === undefined ? {} : { projectIds: scope.projectIds }),
-                  ...(label === undefined ? {} : { environmentLabel: label }),
-                  ...(searchMessages ? {} : { titlesOnly: true }),
-                }),
-          }),
-        );
+        return [
+          {
+            environmentId,
+            atom: options.getSearchAtom(environmentId, {
+              query,
+              ...(before === null
+                ? {}
+                : {
+                    olderSettledBefore: before,
+                    ...(scope.projectIds === undefined ? {} : { projectIds: scope.projectIds }),
+                    ...(label === undefined ? {} : { environmentLabel: label }),
+                    ...(searchMessages ? {} : { titlesOnly: true }),
+                  }),
+            }),
+          },
+        ];
+      });
+    }).pipe(Atom.withLabel(`${options.labelPrefix}-requests:${key}`)),
+  );
+  const results = Atom.family((key: string) =>
+    Atom.make((get): ThreadSearchResultsState => {
+      const matches: EnvironmentThreadSearchMatch[] = [];
+      const rows: Array<ThreadSearchResultsState["rows"][number]> = [];
+      let isLoading = false;
+      let failedEnvironmentCount = 0;
+      for (const { environmentId, atom } of get(searches(key))) {
+        const result = get(atom);
         isLoading ||= result.waiting;
+        if (!result.waiting && AsyncResult.isFailure(result)) failedEnvironmentCount += 1;
         const value = AsyncResult.getOrElse(result, () => null);
         if (value !== null) {
           matches.push(...value.matches.map((match) => ({ ...match, environmentId })));
@@ -164,7 +174,12 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
         }
       }
 
-      return { matches, isLoading, rows: rows.length === 0 ? EMPTY_SEARCH_ROWS : rows };
+      return {
+        matches,
+        isLoading,
+        failedEnvironmentCount,
+        rows: rows.length === 0 ? EMPTY_SEARCH_ROWS : rows,
+      };
     }).pipe(Atom.withLabel(`${options.labelPrefix}:${key}`)),
   );
   const rowsAtom = Atom.family((rowsKey: string) => {
@@ -182,6 +197,12 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
   });
   return {
     results,
+    retryFailed(registry: AtomRegistry.AtomRegistry, key: string) {
+      for (const { atom } of registry.get(searches(key))) {
+        const result = registry.get(atom);
+        if (!result.waiting && AsyncResult.isFailure(result)) registry.refresh(atom);
+      }
+    },
     /** One environment's older settled rows for a search key, for `mountRows`. */
     rows: (key: string, environmentId: EnvironmentId) =>
       rowsAtom(JSON.stringify([key, environmentId])),

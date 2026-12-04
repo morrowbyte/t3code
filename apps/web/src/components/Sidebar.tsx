@@ -75,6 +75,7 @@ import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
 import {
   CheckIcon,
   ChevronDownIcon,
+  CircleAlertIcon,
   FolderIcon,
   ListFilterIcon,
   PlusIcon,
@@ -1337,6 +1338,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? {}
       : { projectIds: scopedProjectRefs.map((projectRef) => projectRef.projectId) },
   );
+  const searchIncomplete = !threadSearch.isPending && threadSearch.failedEnvironmentCount > 0;
   const routeDraftIdForRows = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
   const visibleDraftSessionCount = useComposerDraftStore((store) => {
     let count = 0;
@@ -1555,21 +1557,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
   );
 
-  // The highlight follows its thread, so rows that arrive late do not move
-  // it under Enter; a new query starts at the top.
-  const activeSearchResultIndex = Math.max(
-    0,
-    searchHighlightKey === null ? 0 : threadSearchResultKeys.indexOf(searchHighlightKey),
-  );
-  const setActiveSearchResultIndex = (index: number | ((index: number) => number)) =>
-    setSearchHighlightKey(
-      threadSearchResultKeys[
-        typeof index === "function" ? index(activeSearchResultIndex) : index
-      ] ?? null,
-    );
+  // The highlight follows its thread through late results. If an explicitly chosen thread
+  // disappears, don't silently turn Enter into a click on a different thread.
+  const activeSearchResultIndex =
+    searchHighlightKey === null
+      ? threadSearchResultKeys.length > 0
+        ? 0
+        : -1
+      : threadSearchResultKeys.indexOf(searchHighlightKey);
+  const searchHighlightLost =
+    searchHighlightKey !== null && activeSearchResultIndex === -1 && threadSearchResults.length > 0;
+  const setActiveSearchResultIndex = (index: number) =>
+    setSearchHighlightKey(threadSearchResultKeys[index] ?? null);
   const moveSearchHighlight = (step: 1 | -1) => {
     const count = threadSearchResults.length;
-    setActiveSearchResultIndex((activeSearchResultIndex + step + count) % count);
+    const next =
+      activeSearchResultIndex === -1
+        ? step === 1
+          ? 0
+          : count - 1
+        : (activeSearchResultIndex + step + count) % count;
+    setActiveSearchResultIndex(next);
   };
 
   const orderedThreadKeysRef = useRef(orderedThreadKeys);
@@ -3344,6 +3352,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
+          {isSearchingThreads && searchIncomplete ? (
+            <div className="mx-1 mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-sidebar-border bg-sidebar-row-hover/40 px-2 py-1.5">
+              <CircleAlertIcon aria-hidden className="size-4 shrink-0 text-warning-foreground" />
+              <p role="status" className="min-w-20 flex-1 text-xs text-sidebar-muted-foreground">
+                {threadSearch.failedEnvironmentCount === 1
+                  ? "One machine couldn’t finish searching."
+                  : `${threadSearch.failedEnvironmentCount} machines couldn’t finish searching.`}
+              </p>
+              <Button
+                variant="ghost-muted"
+                size="xs"
+                className="min-h-8 shrink-0"
+                onClick={() => {
+                  threadSearchInputRef.current?.focus();
+                  threadSearch.retryFailed();
+                }}
+              >
+                Retry
+              </Button>
+            </div>
+          ) : null}
+          {isSearchingThreads && searchHighlightLost ? (
+            <p role="status" className="px-2 pt-1 pb-2 text-xs text-sidebar-muted-foreground">
+              That thread is no longer in these results.
+            </p>
+          ) : null}
           {isSearchingThreads ? (
             threadSearchResults.length > 0 ? (
               <TooltipProvider
@@ -3413,7 +3447,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   </ul>
                 </DndContext>
               </TooltipProvider>
-            ) : (
+            ) : searchIncomplete ? null : (
               <p
                 role="status"
                 className="px-2 py-6 text-center text-xs text-sidebar-muted-foreground"

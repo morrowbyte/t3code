@@ -32,6 +32,8 @@ button:focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
 .search:focus-within { border-color:var(--focus); }
 #search { min-width:0; flex:1; border:0; padding:0; background:none; outline:none; color:var(--text); }
 #search::placeholder { color:var(--muted); }
+#clear-search { border:0; border-radius:4px; background:none; padding:2px 6px; white-space:nowrap; }
+#clear-search:hover { background:var(--hover); }
 kbd { font:11px system-ui,sans-serif; border:1px solid var(--line); border-radius:4px; padding:1px 5px; background:var(--surface); white-space:nowrap; }
 #status { padding:12px 19px 6px; font-size:11px; font-weight:600; color:var(--muted); }
 #message { margin:4px 18px 8px; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
@@ -52,6 +54,15 @@ footer { display:flex; min-height:44px; align-items:center; justify-content:spac
   gap:4px 8px; padding:5px 13px; border-top:1px solid var(--line); color:var(--muted); font-size:11px; }
 .footer-status,.footer-actions { display:flex; align-items:center; gap:7px; }
 .plain { border:0; padding:6px; border-radius:5px; background:none; }
+#review { margin:2px 18px; flex:1; min-height:0; overflow:auto; }
+.review-card { padding:16px; border:1px solid var(--line); border-radius:8px; background:var(--inset); }
+.review-card h2 { margin:0; font-size:15px; overflow-wrap:anywhere; }
+.review-card p { margin:8px 0 0; color:var(--muted); }
+#review-vault { margin-top:3px; font-size:12px; overflow-wrap:anywhere; }
+.review-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
+.review-actions button { min-height:32px; border:1px solid var(--line); border-radius:6px; padding:4px 10px; background:var(--surface); }
+.review-actions button:hover { background:var(--hover); }
+.review-actions #fill-once { border-color:var(--focus); background:var(--badge); color:var(--accent); font-weight:600; }
 [hidden] { display:none !important; }
 </style></head><body><main aria-labelledby="heading">
 <header>
@@ -60,12 +71,22 @@ footer { display:flex; min-height:44px; align-items:center; justify-content:spac
 <button type="button" id="close" aria-label="Close picker"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
 </header>
 <div class="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
-<input id="search" role="combobox" aria-label="Search Proton Pass logins" aria-controls="options" aria-expanded="true" aria-autocomplete="list" type="text" placeholder="Search logins or vaults…" spellcheck="false" autocomplete="off"><kbd>Esc</kbd></div>
+<input id="search" role="combobox" aria-label="Search Proton Pass logins" aria-controls="options" aria-expanded="false" aria-autocomplete="list" type="text" placeholder="Search logins or vaults…" spellcheck="false" autocomplete="off"><button type="button" id="clear-search" aria-label="Clear search" hidden>Clear</button><kbd id="escape-hint">Esc to close</kbd></div>
 <div id="status" role="status">Loading logins…</div>
 <p id="message" hidden></p>
 <div id="empty" hidden></div>
 <div id="options" role="listbox" aria-label="Logins"></div>
-<footer><span id="hint" class="footer-status"><kbd>↑ ↓</kbd> Navigate <kbd>↵</kbd> Select</span>
+<section id="review" aria-labelledby="review-title" hidden>
+  <div class="review-card"><h2 id="review-title" dir="auto"></h2>
+  <p id="review-vault" dir="auto"></p>
+  <p id="review-description">Fill this time without saving a link, or remember this login for the exact address above.</p>
+  <div class="review-actions">
+    <button type="button" id="fill-once" aria-describedby="review-description">Fill once</button>
+    <button type="button" id="remember">Remember &amp; fill</button>
+    <button type="button" id="back">Back to search</button>
+  </div></div>
+</section>
+<footer><span id="hint" class="footer-status" hidden><kbd>↑ ↓</kbd> Navigate <kbd>↵</kbd> Select</span>
 <span class="footer-actions"><span id="private" hidden>Sharing paused</span><button type="button" id="resume" class="plain" hidden>Clear fields &amp; resume</button>
 <button type="button" id="manage" class="plain" hidden>Manage links</button></span></footer>
 </main></body></html>`;
@@ -81,6 +102,14 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
   const manage = document.querySelector<HTMLButtonElement>("#manage")!;
   const resume = document.querySelector<HTMLButtonElement>("#resume")!;
   const close = document.querySelector<HTMLButtonElement>("#close")!;
+  const review = document.querySelector<HTMLElement>("#review")!;
+  const searchFrame = document.querySelector<HTMLElement>(".search")!;
+  const clearSearch = document.querySelector<HTMLButtonElement>("#clear-search")!;
+  const escapeHint = document.querySelector<HTMLElement>("#escape-hint")!;
+  const fillOnce = document.querySelector<HTMLButtonElement>("#fill-once")!;
+  const remember = document.querySelector<HTMLButtonElement>("#remember")!;
+  const back = document.querySelector<HTMLButtonElement>("#back")!;
+  const hint = document.querySelector<HTMLElement>("#hint")!;
   document.querySelector("#origin")!.textContent = origin;
   document.querySelector<HTMLElement>("#private")!.hidden = !privateEntry;
   document.querySelector<HTMLElement>("#unsecured")!.hidden = !unsecured;
@@ -92,22 +121,59 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
   let managing = false;
   let finished = false;
   let data: PickerData | undefined;
-  let indexed: { title: string; vault: string; linked: boolean; index: number; query: string }[] =
-    [];
+  let indexed: {
+    title: string;
+    vault: string;
+    linked: boolean;
+    index: number;
+    normalizedTitle: string;
+    query: string;
+  }[] = [];
   let visible: typeof indexed = [];
+  let reviewing: (typeof indexed)[number] | undefined;
   const { promise, resolve } = Promise.withResolvers<Result>();
   const finish = (result?: Result) => {
     if (finished) return;
     finished = true;
     search.disabled = true;
+    clearSearch.disabled = true;
     options.inert = true;
     manage.disabled = true;
     resume.disabled = true;
+    review.inert = true;
     resolve(result);
+  };
+  const syncReview = () => {
+    const open = reviewing !== undefined;
+    searchFrame.hidden = open;
+    options.hidden = open;
+    status.hidden = open;
+    hint.hidden = open || visible.length === 0;
+    search.setAttribute("aria-expanded", String(!open && visible.length > 0));
+    manage.hidden = open || !indexed.some((row) => row.linked);
+    review.hidden = !open;
+    if (reviewing) {
+      document.querySelector("#review-title")!.textContent = reviewing.title;
+      document.querySelector("#review-vault")!.textContent = reviewing.vault;
+    }
+  };
+  const cancelReview = () => {
+    const index = reviewing?.index;
+    reviewing = undefined;
+    syncReview();
+    render(index);
+    search.focus();
   };
   const select = (i: number) => {
     const row = visible[i];
-    if (row) finish({ action: managing ? "remove" : "fill", index: row.index });
+    if (!row) return;
+    if (managing || row.linked) {
+      finish({ action: managing ? "remove" : "fill", index: row.index });
+    } else {
+      reviewing = row;
+      syncReview();
+      fillOnce.focus();
+    }
   };
   const highlight = (index: number, scroll: boolean) => {
     options.children[active]?.setAttribute("aria-selected", "false");
@@ -119,29 +185,71 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
       if (scroll) element.scrollIntoView({ block: "nearest" });
     } else search.removeAttribute("aria-activedescendant");
   };
+  const syncSearchControls = () => {
+    clearSearch.hidden = search.value.length === 0;
+    escapeHint.textContent = clearSearch.hidden ? "Esc to close" : "Esc to clear";
+  };
+  const resetSearch = () => {
+    search.value = "";
+    render();
+    search.focus();
+  };
   const render = (keepIndex?: number) => {
-    if (!data || finished) return;
+    if (finished) return;
+    syncSearchControls();
+    if (!data) return;
     const tokens = normalize(search.value).trim().split(/\s+/).filter(Boolean);
     const matches = indexed.filter(
       (row) => (!managing || row.linked) && tokens.every((token) => row.query.includes(token)),
     );
+    if (tokens.length) {
+      const phrase = tokens.join(" ");
+      const rank = ({ normalizedTitle }: (typeof indexed)[number]) =>
+        normalizedTitle === phrase
+          ? 0
+          : normalizedTitle.startsWith(phrase)
+            ? 1
+            : tokens.every((token) => normalizedTitle.includes(token))
+              ? 2
+              : 3;
+      // Linked logins stay first while browsing and break score ties, but a partial
+      // link should not outrank a more precise explicit search.
+      matches.sort((a, b) => rank(a) - rank(b));
+    }
     // Bound the initial DOM without making any part of the vault unsearchable.
     visible = matches.slice(0, tokens.length || managing ? 80 : 40);
+    const catalogUnavailable = data.catalog === "unavailable" && !managing;
+    const catalogPartial = data.catalog === "partial" && !managing;
     status.textContent =
       data.searchingVaults && !managing
         ? "Searching vaults…"
         : managing
           ? `${matches.length} linked ${matches.length === 1 ? "login" : "logins"} · Remove only from Crew`
-          : matches.length > visible.length
-            ? `Showing ${visible.length} of ${matches.length} logins · Search all vaults`
-            : `${matches.length} ${matches.length === 1 ? "login" : "logins"}`;
-    empty.hidden = visible.length > 0 || data.searchingVaults === true;
+          : catalogUnavailable
+            ? matches.length
+              ? "Vaults unavailable · Only saved Crew links shown"
+              : "Proton Pass vaults unavailable"
+            : catalogPartial
+              ? `${matches.length} ${matches.length === 1 ? "login" : "logins"} in loaded vaults and Crew links`
+              : matches.length > visible.length
+                ? `Showing ${visible.length} of ${matches.length} logins · Search all vaults`
+                : `${matches.length} ${matches.length === 1 ? "login" : "logins"}`;
+    empty.hidden =
+      visible.length > 0 || (data.searchingVaults === true && !managing) || catalogUnavailable;
     empty.textContent = tokens.length
-      ? "No matches. Try a login or vault name."
-      : "No logins to show.";
+      ? catalogPartial
+        ? "No matches in the available logins. Clear search to try again."
+        : "No matches. Try a login or vault name."
+      : managing
+        ? "No Crew links for this site."
+        : catalogPartial
+          ? "No logins were found in the available vaults."
+          : "No active Proton Pass logins.";
     message.textContent = data.message;
     message.hidden = !data.message;
-    manage.hidden = !indexed.some((row) => row.linked);
+    if (data.message) search.setAttribute("aria-describedby", "message");
+    else search.removeAttribute("aria-describedby");
+    syncReview();
     manage.textContent = managing ? "Back to logins" : "Manage links";
     const fragment = document.createDocumentFragment();
     for (const [i, row] of visible.entries()) {
@@ -170,7 +278,7 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
         .join(" · ");
       const action = document.createElement("span");
       action.className = "row-action";
-      action.textContent = managing ? "Remove link" : row.linked ? "Fill ↵" : "Link here & fill ↵";
+      action.textContent = managing ? "Remove link" : row.linked ? "Fill ↵" : "Choose ↵";
       label.append(title, vault);
       option.append(icon, label, action);
       option.addEventListener("pointermove", () => highlight(i, false));
@@ -186,7 +294,19 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
   search.addEventListener("input", () => render());
   document.addEventListener("keydown", (event) => {
     if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === "Escape") finish();
+    if (event.key === "Escape") {
+      if (event.repeat) return;
+      event.preventDefault();
+      if (reviewing) cancelReview();
+      else if (search.value) resetSearch();
+      else finish();
+      return;
+    }
+    // A held Enter must not select a login and implicitly confirm it in the new view.
+    if (reviewing && event.key === "Enter" && event.repeat) {
+      event.preventDefault();
+      return;
+    }
     if (document.activeElement !== search || finished) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -199,12 +319,18 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
       select(active);
     }
   });
+  clearSearch.addEventListener("click", resetSearch);
   manage.addEventListener("click", () => {
     managing = !managing;
-    search.value = "";
-    render();
-    search.focus();
+    resetSearch();
   });
+  fillOnce.addEventListener("click", () => {
+    if (reviewing) finish({ action: "fill-once", index: reviewing.index });
+  });
+  remember.addEventListener("click", () => {
+    if (reviewing) finish({ action: "remember", index: reviewing.index });
+  });
+  back.addEventListener("click", cancelReview);
   resume.addEventListener("click", () => finish({ action: "resume" }));
   close.addEventListener("click", () => finish());
 
@@ -214,8 +340,19 @@ export function runProtonPassPickerView(origin: string, privateEntry: boolean, u
       const keepIndex = visible[active]?.index;
       data = next;
       indexed = next.items
-        .map((row, index) => ({ ...row, index, query: normalize(`${row.title} ${row.vault}`) }))
-        .sort((a, b) => Number(b.linked) - Number(a.linked) || a.title.localeCompare(b.title));
+        .map((row, index) => ({
+          ...row,
+          index,
+          normalizedTitle: normalize(row.title).trim().replace(/\s+/g, " "),
+          query: normalize(`${row.title} ${row.vault}`),
+        }))
+        .sort(
+          (a, b) =>
+            Number(b.linked) - Number(a.linked) ||
+            a.title.localeCompare(b.title) ||
+            a.vault.localeCompare(b.vault) ||
+            a.index - b.index,
+        );
       render(keepIndex);
     },
   };

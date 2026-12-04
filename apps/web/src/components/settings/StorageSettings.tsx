@@ -276,6 +276,12 @@ function lastRunSummary(
   return entries.map((entry) => `${entry.label}: ${entry.counts}`).join(" · ");
 }
 
+const CLEANUP_OUTCOME_LABELS = {
+  removed: "Removed",
+  kept: "Kept",
+  failed: "Failed",
+} as const;
+
 function CleanupResults({
   report,
   environmentLabel,
@@ -294,6 +300,22 @@ function CleanupResults({
             : entry.kind === "logs"
               ? "Rotated logs"
               : "Browser artifacts";
+        const space =
+          entry.bytes !== null
+            ? entry.outcome === "kept"
+              ? `${formatBytes(entry.bytes)} on disk`
+              : `${formatBytes(entry.bytes)} recovered`
+            : entry.kind === "worktree" && entry.outcome === "kept"
+              ? "Size not measured"
+              : null;
+        const detail = [
+          entry.kind !== "worktree" && entry.files !== null
+            ? `${entry.files.toLocaleString()} ${entry.files === 1 ? "file" : "files"}`
+            : null,
+          space,
+        ]
+          .filter(Boolean)
+          .join(" · ");
         return (
           <SettingsRow
             key={`${entry.path ?? entry.kind}:${entry.threadId ?? index}`}
@@ -328,19 +350,16 @@ function CleanupResults({
               </span>
             }
             control={
-              (entry.outcome === "removed" ||
-                (entry.outcome === "kept" && entry.bytes !== null)) && (
-                <span className="text-xs text-muted-foreground">
-                  {[
-                    entry.kind !== "worktree" && entry.files !== null
-                      ? `${entry.files.toLocaleString()} ${entry.files === 1 ? "file" : "files"}`
-                      : null,
-                    entry.bytes !== null ? formatBytes(entry.bytes) : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
+              <span className="flex flex-col items-end gap-0.5 text-right text-xs">
+                <span
+                  className={
+                    entry.outcome === "failed" ? "font-medium text-destructive" : "font-medium"
+                  }
+                >
+                  {CLEANUP_OUTCOME_LABELS[entry.outcome]}
                 </span>
-              )
+                {detail && <span className="text-muted-foreground">{detail}</span>}
+              </span>
             }
           />
         );
@@ -464,14 +483,22 @@ function CleanupSection() {
           {...searchableSetting("storage-delete-now")}
           description={
             <span>
-              {!hasRules
-                ? "Turn on a cleanup rule to use this."
-                : summaries.map(({ environment, label, description }) => (
+              {!hasRules ? (
+                "Turn on a cleanup rule to use this."
+              ) : (
+                <>
+                  <span className="block">
+                    Applies the enabled rules immediately. Last run shows what happened before, not
+                    a preview.
+                  </span>
+                  {summaries.map(({ environment, label, description }) => (
                     <span key={environment.environmentId} className="block">
                       {supported.length > 1 ? `${label}: ` : ""}
                       {description}
                     </span>
                   ))}
+                </>
+              )}
             </span>
           }
           control={

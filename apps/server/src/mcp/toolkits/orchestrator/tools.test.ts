@@ -27,3 +27,10 @@ it("refuses a t3_thread_update whose fields do not fit its action", () => {
     true,
   );
 });
+
+it("offers an on-demand task status read without instructing the agent to poll", () => {
+  const { description } = OrchestratorToolkit.tools.task_status;
+  expect(description).toContain("when the user asks for an update");
+  expect(description).toContain("Do not poll");
+  expect(description).not.toContain("Do not call it on a running task");
+});

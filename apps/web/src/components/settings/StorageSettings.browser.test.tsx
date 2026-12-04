@@ -159,6 +159,80 @@ it("keeps cleanup disabled when settled retention and all other rules are off", 
   expect(state.run).not.toHaveBeenCalled();
 });
 
+it("shows each historical cleanup outcome and distinguishes unmeasured from recovered space", async () => {
+  setup();
+  withSavedAge(30);
+  state.targets = [{ environmentId: "env-a", settings: state.settings }];
+  const completed = "2026-03-05T12:00:00.000Z";
+  state.report = {
+    trigger: "automatic",
+    startedAt: completed,
+    finishedAt: completed,
+    entries: [
+      {
+        kind: "worktree",
+        outcome: "kept",
+        reason: "Has uncommitted changes",
+        path: "/fixture/worktrees/keep",
+        projectPath: "/fixture/project",
+        threadId: null,
+        threadTitle: "Keep my refactor",
+        bytes: null,
+        files: null,
+      },
+      {
+        kind: "worktree",
+        outcome: "removed",
+        reason: "Inactive for 30 days",
+        path: "/fixture/worktrees/old",
+        projectPath: "/fixture/project",
+        threadId: null,
+        threadTitle: null,
+        bytes: 536870912,
+        files: null,
+      },
+      {
+        kind: "logs",
+        outcome: "failed",
+        reason: "One file could not be removed",
+        path: null,
+        projectPath: null,
+        threadId: null,
+        threadTitle: null,
+        bytes: 2048,
+        files: 1,
+      },
+    ],
+    counts: { kept: 1, removed: 1, failed: 1 },
+    bytesFreed: 536872960,
+    omittedCount: 0,
+  };
+
+  await using screen = await render(panel());
+  await expect
+    .element(
+      screen.getByText(
+        "Applies the enabled rules immediately. Last run shows what happened before, not a preview.",
+      ),
+    )
+    .toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: /Last run/ }));
+  await expect.element(screen.getByText("Kept", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Size not measured")).toBeVisible();
+  await expect.element(screen.getByText("Has uncommitted changes")).toBeVisible();
+  await expect.element(screen.getByText("Keep my refactor")).toBeVisible();
+  await expect
+    .element(screen.getByText("/fixture/worktrees/keep", { exact: true }).last())
+    .toBeVisible();
+  await expect.element(screen.getByText("Removed", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("512 MB recovered", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Failed", { exact: true })).toBeVisible();
+  await expect
+    .element(screen.getByText("1 file · 2.00 KB recovered", { exact: true }))
+    .toBeVisible();
+  expect(state.run).not.toHaveBeenCalled();
+});
+
 const rule = "Delete old browser artifacts";
 const ruleSwitch = (screen: Screen) => screen.getByRole("switch", { name: rule });
 const daysInput = (screen: Screen) => screen.getByLabelText(`${rule} in days`);

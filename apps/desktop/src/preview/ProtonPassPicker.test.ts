@@ -6,6 +6,7 @@ import {
   makeProtonPassPicker,
   restoreAutofillWebviewFocus,
   watchProtonPassTarget,
+  waitForPickerOwnerFocus,
 } from "./ProtonPassPicker.ts";
 import { makeAutofill, type AutofillTarget, type LinkedLogin } from "./ProtonPassAutofill.ts";
 import { ProtonPassUnavailable } from "./ProtonPassCli.ts";
@@ -62,7 +63,7 @@ const setup = (origin: string, linked = false) => {
           { title: login.title, vault: "Infrastructure", linked },
         ]);
         expect(provider.credentials).not.toHaveBeenCalled();
-        return { action: "fill", index: 0 };
+        return { action: linked ? "fill" : "remember", index: 0 };
       },
     ),
     confirmHttp: vi.fn(async (_origin: string) => {
@@ -96,6 +97,30 @@ it("cancelling the HTTP confirmation leaves fields, links and sharing alone", as
   expect(target.clearAndResume).not.toHaveBeenCalled();
   expect(order).toEqual([]);
 });
+it("fills an unlinked login privately without writing a link", async () => {
+  const { open, target, ui, service, order } = setup("https://switch.test");
+  ui.choose.mockImplementationOnce(async (_target, data) => {
+    await data;
+    return { action: "fill-once", index: 0 };
+  });
+  await open(target, ui);
+  expect(order).toEqual(["private", "read", "fill"]);
+  expect(await service.linked(target)).toEqual([]);
+});
+
+it("still requires HTTP confirmation for a one-time fill", async () => {
+  const { open, target, ui, provider, service } = setup("http://switch.test:8080");
+  ui.confirmHttp.mockResolvedValueOnce(false);
+  ui.choose.mockImplementationOnce(async (_target, data) => {
+    await data;
+    return { action: "fill-once", index: 0 };
+  });
+  await open(target, ui);
+  expect(ui.confirmHttp).toHaveBeenCalledWith(target.origin);
+  expect(provider.credentials).not.toHaveBeenCalled();
+  expect(await service.linked(target)).toEqual([]);
+});
+
 it("does not fill if the tab navigates while the picker is open", async () => {
   const { open, target, ui, provider } = setup("https://switch.test", true);
   let current = true;
@@ -116,6 +141,7 @@ it("browses across vaults without resolving a password, even if a vault is locke
     expect(await data).toEqual({
       items: [{ title: login.title, vault: "Infrastructure", linked: false }],
       message: "Some vaults could not be loaded.",
+      catalog: "partial",
     });
     return;
   });
@@ -146,7 +172,7 @@ it("keeps clear and resume reachable independently of a locked vault", async () 
 it("focuses only the exact owned host webview and rejects missing document focus", async () => {
   const document = {
     activeElement: null as unknown,
-    hasFocus: () => true,
+    hasFocus: () => false,
     visibilityState: "visible",
     querySelectorAll: (_selector: string) => [other, selected],
   };
@@ -173,16 +199,17 @@ it("focuses only the exact owned host webview and rejects missing document focus
     isFocused: () => true,
     hostWebContents: host,
     focus: vi.fn(),
+    executeJavaScriptInIsolatedWorld: vi.fn(async () => true),
   };
   await restoreAutofillWebviewFocus(owner, contents as unknown as Electron.WebContents);
   expect(document.activeElement).toBe(selected);
   expect(other.focus).not.toHaveBeenCalled();
   expect(contents.focus).toHaveBeenCalledOnce();
-  document.hasFocus = () => false;
+  contents.executeJavaScriptInIsolatedWorld.mockResolvedValueOnce(false);
   await expect(
     restoreAutofillWebviewFocus(owner, contents as unknown as Electron.WebContents),
   ).rejects.toThrow();
-  expect(contents.focus).toHaveBeenCalledOnce();
+  expect(contents.focus).toHaveBeenCalledTimes(2);
 });
 
 it("watches the guest, ignores frame navigation, and detaches its lifecycle listeners", () => {
@@ -269,3 +296,70 @@ it("closes the native picker when the target is destroyed and cancels in-flight 
     lifetime.dispose();
   }
 });
+
+it("lets the compositor restore native owner focus before returning the picker selection", async () => {
+  const owner = Object.assign(new NodeEvents.EventEmitter(), {
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    isFocused: vi.fn(() => false),
+  });
+  const result = waitForPickerOwnerFocus(owner as unknown as Electron.BrowserWindow);
+  expect(owner.listenerCount("focus")).toBe(1);
+  owner.isFocused.mockReturnValue(true);
+  owner.emit("focus");
+  await expect(result).resolves.toBe(true);
+  expect(owner.eventNames()).toEqual([]);
+});
+
+it("fails closed if the compositor never returns focus to the owner", async () => {
+  const owner = Object.assign(new NodeEvents.EventEmitter(), {
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    isFocused: () => false,
+  });
+  vi.useFakeTimers();
+  try {
+    const result = waitForPickerOwnerFocus(owner as unknown as Electron.BrowserWindow);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toBe(false);
+    expect(owner.eventNames()).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("discards focus regained after the target navigated during modal handoff", async () => {
+  const guest = new NodeEvents.EventEmitter();
+  const target = watchProtonPassTarget(guest as unknown as Electron.WebContents);
+  const owner = Object.assign(new NodeEvents.EventEmitter(), {
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    isFocused: vi.fn(() => false),
+  });
+  const result = waitForPickerOwnerFocus(owner as unknown as Electron.BrowserWindow, target.signal);
+  guest.emit("did-start-navigation", { isMainFrame: true });
+  owner.isFocused.mockReturnValue(true);
+  owner.emit("focus");
+  await expect(result).resolves.toBe(false);
+  expect(owner.eventNames()).toEqual([]);
+  target.dispose();
+});
+
+it.each(["missing", "locked"] as const)(
+  "keeps %s distinct from an empty catalog",
+  async (state) => {
+    const { open, target, ui, provider } = setup("https://switch.test");
+    const unavailable = ProtonPassUnavailable.new(state);
+    provider.vaults.mockRejectedValueOnce(unavailable);
+    ui.choose.mockImplementationOnce(async (_target, data) => {
+      expect(await data).toEqual({
+        items: [],
+        message: unavailable.message,
+        catalog: "unavailable",
+      });
+      return;
+    });
+    await open(target, ui);
+    expect(provider.credentials).not.toHaveBeenCalled();
+  },
+);

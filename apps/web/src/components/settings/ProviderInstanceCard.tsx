@@ -8,6 +8,7 @@ import {
   DownloadIcon,
   ExternalLinkIcon,
   LayersIcon,
+  PackageIcon,
   PlusIcon,
   Trash2Icon,
   XIcon,
@@ -814,12 +815,18 @@ export function ProviderInstanceCard({
     compatibility !== undefined &&
     compatibility.status !== "supported" &&
     compatibility.status !== "unknown";
-  const VersionAdvisoryIcon = hasCompatibilityWarning ? AlertTriangleIcon : ArrowUpCircleIcon;
-  const onRunVersionAction = readOnly
-    ? undefined
-    : versionAdvisory?.targetVersion
-      ? onInstallRecommended
-      : onRunUpdate;
+  const manualUpdate = versionAdvisory?.manualUpdate;
+  const VersionAdvisoryIcon = hasCompatibilityWarning
+    ? AlertTriangleIcon
+    : manualUpdate
+      ? PackageIcon
+      : ArrowUpCircleIcon;
+  const onRunVersionAction =
+    readOnly || manualUpdate
+      ? undefined
+      : versionAdvisory?.targetVersion
+        ? onInstallRecommended
+        : onRunUpdate;
   const urlAuthAction = liveProvider?.auth.action;
   const displayName =
     instance.displayName?.trim() || driverOption?.label || String(instance.driver);
@@ -1021,10 +1028,10 @@ export function ProviderInstanceCard({
               render={
                 <Button
                   type="button"
-                  size={mode === "list" ? "icon-micro" : "icon-xs"}
+                  size={manualUpdate ? "compact" : mode === "list" ? "icon-micro" : "icon-xs"}
                   variant="ghost-muted"
                   className={mode === "list" ? "pointer-events-auto relative shrink-0" : undefined}
-                  aria-label={`${updateProgress ? "Updating" : versionAdvisory.title}, view details`}
+                  aria-label={`${updateProgress ? "Updating" : (manualUpdate?.label ?? versionAdvisory.title)}, view details`}
                 >
                   {updateProgress ? (
                     <Spinner tone="muted" {...(mode === "list" ? { size: "sm" as const } : {})} />
@@ -1036,6 +1043,7 @@ export function ProviderInstanceCard({
                       )}
                     />
                   )}
+                  {manualUpdate ? <span>{manualUpdate.label}</span> : null}
                 </Button>
               }
             />
@@ -1060,6 +1068,11 @@ export function ProviderInstanceCard({
               {versionAdvisory.detail}
             </p>
           </div>
+          {manualUpdate ? (
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {manualUpdate.instructions}
+            </p>
+          ) : null}
           {onRunVersionAction ? (
             <Button
               type="button"

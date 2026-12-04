@@ -1202,6 +1202,25 @@ describe("DesktopBrowserHost", () => {
     }),
   );
 
+  it.effect("reads the frame tree of a background guest without changing focus", () =>
+    Effect.gen(function* () {
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const { connection } = yield* connect(host);
+
+      yield* command(connection, 1, "Page.getFrameTree");
+      yield* settle;
+      expect(debuggee.methods).toContain("Page.getFrameTree");
+      expect(debuggee.focusEmulation).toEqual([]);
+
+      debuggee.release();
+      yield* settle;
+      yield* TestClock.adjust("1 minute");
+      expect(debuggee.focusEmulation).toEqual([]);
+    }),
+  );
+
   it.effect("lets a guest throttle through a turn that only sent it housekeeping", () =>
     Effect.gen(function* () {
       const host = yield* makeDrawnHost;
