@@ -581,3 +581,27 @@ it.effect.each([
     }
   }).pipe(Effect.scoped),
 );
+
+it("only exposes exact resumable IDs to voice continuation", () => {
+  const intents = [
+    { id: "interrupted", status: "interrupted", resumable: true },
+    { id: "cancelled", status: "cancelled", resumable: false },
+    { id: "completed", status: "completed", resumable: false },
+    { id: "other", status: "running" },
+  ].map((intent) => ({
+    ...intent,
+    request: "Existing work",
+    provisional: false,
+    sources: [],
+    result: null,
+  }));
+  const validate = new AjvJsonSchemaValidator().getValidator(
+    voiceIntakeDecisionOutputSchema({ ...snapshot, intents }) as JsonSchemaType,
+  );
+  const sources = [{ segmentId: "segment", revision: 1, quote: "Mach weiter." }];
+  const accepts = (intentId: string) =>
+    validate({ requestId: snapshot.requestId, actions: [{ type: "resume", intentId, sources }] })
+      .valid;
+  assert.isTrue(accepts("interrupted"));
+  for (const id of ["cancelled", "completed", "other", "unknown"]) assert.isFalse(accepts(id));
+});

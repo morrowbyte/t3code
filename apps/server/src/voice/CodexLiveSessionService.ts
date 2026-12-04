@@ -61,6 +61,10 @@ import * as ConversationWorkCoordinator from "../orchestration-v2/ConversationWo
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as CodexLiveEventHub from "./CodexLiveEventHub.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import { isVoiceWorkActive, voiceRunStatus } from "./voiceWorkStatus.ts";
 import { voiceAnswerParagraphs } from "./voiceAnswerParagraphs.ts";
@@ -522,12 +526,6 @@ export const layer: Layer.Layer<
       );
       if (finalMessages.length !== 1) return undefined;
       if (finalMessages[0]!.text.trim().length === 0) return undefined;
-      // Git snapshots support undo, not conversation delivery. Research in a
-      // non-repository workspace legitimately completes with a missing snapshot.
-      if (
-        projection.subagents.some((child) => child.runId === runId && child.status !== "completed")
-      )
-        return undefined;
       return {
         attemptId: attempt.id,
         finalMessageId: finalMessages[0]!.id,
@@ -542,7 +540,46 @@ export const layer: Layer.Layer<
       (item.id.startsWith("turn-item:steering-delivery-failure:") ||
         item.id.startsWith("turn-item:runtime-request-delivery-failure:"));
 
-    const publicReadbackResults = (projection: ReadbackProjection, runId: string) => {
+    const inspectReadback = (projection: ReadbackProjection, runId: string) => {
+      const run = projection.runs.find((candidate) => candidate.id === runId);
+      if (run === undefined || isVoiceWorkActive(run.status)) return { type: "pending" } as const;
+      if (run.status !== "completed" || run.rootNodeId === null)
+        return { type: "blocked" } as const;
+      const children = projection.subagents.filter((child) => child.runId === runId);
+      if (children.some((child) => isVoiceWorkActive(child.status)))
+        return { type: "pending" } as const;
+      // A Git snapshot supports undo, not delivery. A complete canonical message is still not
+      // proof that the requested work succeeded when some delegated work terminated unsuccessfully.
+      const report = readbackResult(projection, runId);
+      if (!report) return { type: "pending" } as const;
+      const childStatuses = [
+        ...new Set(
+          children.flatMap((child) => (child.status === "completed" ? [] : [child.status])),
+        ),
+      ].sort();
+      return childStatuses.length
+        ? ({ type: "blocked_report", childStatuses, ...report } as const)
+        : ({ type: "ready", ...report } as const);
+    };
+
+    const reportFields = (result: ReturnType<typeof inspectReadback>, limit: number) => ({
+      resultReady: result.type === "ready",
+      result: result.type === "ready" ? result.text.slice(0, limit) : null,
+      resultTruncated: result.type === "ready" && result.text.length > limit,
+      ...(result.type === "blocked_report"
+        ? {
+            blockedReport: result.text.slice(0, limit),
+            blockedReportTruncated: result.text.length > limit,
+            unfinishedChildStatuses: result.childStatuses,
+          }
+        : {}),
+    });
+
+    const publicReadbackResults = (
+      projection: ReadbackProjection,
+      runId: string,
+      report = inspectReadback(projection, runId),
+    ) => {
       const run = projection.runs.find((candidate) => candidate.id === runId);
       if (!run) return [];
       const attempt = projection.attempts.find(
@@ -601,6 +638,20 @@ export const layer: Layer.Layer<
           },
         ];
       }
+      if (report.type === "blocked_report")
+        return [
+          ...deliveryFailures,
+          {
+            attemptId: report.attemptId,
+            messageId: report.finalMessageId,
+            deliveryId: `blocked-report:${runId}:${report.finalMessageId}`,
+            text: encodeReceipt({
+              type: "background_task_blocked_report",
+              runId,
+              ...reportFields(report, 16_384),
+            }),
+          },
+        ];
       if (!["running", "waiting"].includes(run.status) || run.rootNodeId === null || !attempt)
         return deliveryFailures;
       const latestTurn = latestProviderTurnForAttempt(projection.providerTurns, attempt.id);
@@ -739,29 +790,6 @@ export const layer: Layer.Layer<
       return [...deliveryFailures, ...updates];
     };
 
-    const inspectReadback = (projection: ReadbackProjection, runId: string) => {
-      const run = projection.runs.find((candidate) => candidate.id === runId);
-      if (
-        run === undefined ||
-        ["preparing", "queued", "starting", "running", "waiting"].includes(run.status)
-      )
-        return { type: "pending" } as const;
-      if (run.status !== "completed" || run.rootNodeId === null) {
-        return { type: "blocked" } as const;
-      }
-      const children = projection.subagents.filter((child) => child.runId === runId);
-      if (children.some((child) => child.status !== "completed")) {
-        return children.some((child) =>
-          ["idle", "pending", "running", "waiting"].includes(child.status),
-        )
-          ? ({ type: "pending" } as const)
-          : ({ type: "blocked" } as const);
-      }
-      const result = readbackResult(projection, runId);
-      if (result === undefined) return { type: "pending" } as const;
-      return { type: "ready", ...result } as const;
-    };
-
     const quietStatus = (projection: ReadbackProjection, runId: string, now: DateTime.Utc) => {
       const run = projection.runs.find((run) => run.id === runId);
       if (!run || !["running", "waiting"].includes(run.status) || run.activeAttemptId === null)
@@ -830,18 +858,21 @@ export const layer: Layer.Layer<
               ),
             ),
           ).pipe(Effect.forkScoped);
-          const appendPublic = (projection: ReadbackProjection) =>
+          const appendPublic = (
+            projection: ReadbackProjection,
+            result: ReturnType<typeof inspectReadback>,
+          ) =>
             Effect.forEach(
-              publicReadbackResults(projection, input.runId),
+              publicReadbackResults(projection, input.runId, result),
               (update) => appendDurableOutput({ ...input, ...update, kind: "context" }),
               { discard: true },
             );
           let settled = false;
           const appendProjection = Effect.fn("CodexLiveSessionService.appendReadbackProjection")(
             function* (projection: ReadbackProjection) {
-              yield* appendPublic(projection);
-              if (settled) return;
               const result = inspectReadback(projection, input.runId);
+              yield* appendPublic(projection, result);
+              if (settled) return;
               if (result.type === "pending") return;
               settled = true;
               yield* Fiber.interrupt(quietWorker);
@@ -1065,10 +1096,13 @@ export const layer: Layer.Layer<
               !targetMatches(latestProjection, sourceProjection)
             )
               return;
-            const finalResult = readbackResult(latestProjection, input.runId);
+            const report =
+              input.kind === "final" ? inspectReadback(latestProjection, input.runId) : undefined;
             const latestFinal =
               input.kind === "final"
-                ? finalResult && { ...finalResult, messageId: finalResult.finalMessageId }
+                ? report?.type === "ready"
+                  ? { ...report, messageId: report.finalMessageId }
+                  : undefined
                 : input.kind === "status"
                   ? quietStatus(latestProjection, input.runId, yield* DateTime.now)
                   : publicReadbackResults(latestProjection, input.runId).find(
@@ -1145,7 +1179,8 @@ export const layer: Layer.Layer<
               )
                 return false;
               if (input.kind === "final") {
-                const current = readbackResult(currentProjection, input.runId);
+                const report = inspectReadback(currentProjection, input.runId);
+                const current = report.type === "ready" ? report : undefined;
                 return (
                   current?.attemptId === input.attemptId &&
                   current.finalMessageId === input.messageId &&
@@ -2039,9 +2074,7 @@ export const layer: Layer.Layer<
                   childThreadId: target.projection.thread.id,
                   projectId: target.projection.thread.projectId,
                   ...voiceRunStatus(target.projection, target.run, yield* DateTime.now),
-                  resultReady: result.type === "ready",
-                  result: result.type === "ready" ? result.text.slice(0, 16_384) : null,
-                  resultTruncated: result.type === "ready" && result.text.length > 16_384,
+                  ...reportFields(result, 16_384),
                 },
               ],
             });
@@ -2091,9 +2124,7 @@ export const layer: Layer.Layer<
                       taskId,
                       threadId: latest.projection.thread.id,
                       ...voiceRunStatus(latest.projection, latest.run, yield* DateTime.now),
-                      resultReady: result.type === "ready",
-                      result: result.type === "ready" ? result.text.slice(0, 16_384) : null,
-                      resultTruncated: result.type === "ready" && result.text.length > 16_384,
+                      ...reportFields(result, 16_384),
                     });
                   }),
                 ),
@@ -2184,9 +2215,7 @@ export const layer: Layer.Layer<
                   projectId: target.thread.projectId,
                   ...voiceRunStatus(target, latest, observedAt),
                   request: child.prompt.slice(0, 2_000),
-                  resultReady: result.type === "ready",
-                  resultTruncated: result.type === "ready" && result.text.length > resultLimit,
-                  result: result.type === "ready" ? result.text.slice(0, resultLimit) : null,
+                  ...reportFields(result, resultLimit),
                 };
               }),
             { concurrency: 4 },
@@ -2210,9 +2239,7 @@ export const layer: Layer.Layer<
               const result = inspectReadback(projection, task.id);
               return {
                 ...voiceRunStatus(projection, task, observedAt),
-                resultReady: result.type === "ready",
-                resultTruncated: result.type === "ready" && result.text.length > resultLimit,
-                result: result.type === "ready" ? result.text.slice(0, resultLimit) : null,
+                ...reportFields(result, resultLimit),
               };
             }),
           });
@@ -2972,6 +2999,23 @@ export const layer: Layer.Layer<
           // locator. Keep actual child task IDs for isolated/provisional work.
           const isMainIntent = (intent: VoiceIntakeIntent) =>
             intent.threadId === row.thread_id && intent.taskId === intent.id;
+          const canResume = (intent: VoiceIntakeIntent, projection: ReadbackProjection) => {
+            if (
+              !isMainIntent(intent) ||
+              intent.provisional ||
+              !intent.claimedSources.length ||
+              projection.thread.deletedAt !== null ||
+              projection.thread.archivedAt !== null ||
+              intent.claimedSources.some(
+                (part) => part.stopId !== (projection.thread.voiceIntakeStopId ?? null),
+              ) ||
+              projection.runs.some((run) => isVoiceWorkActive(run.status)) ||
+              projection.runtimeRequests.some((request) => request.status === "pending")
+            )
+              return false;
+            const source = latestExecutedRun(projection.runs);
+            return source?.id === intent.runId && source.status === "interrupted";
+          };
           const read = (intent: VoiceIntakeIntent) =>
             (isMainIntent(intent)
               ? threads.getThreadRecords(ThreadId.make(row.thread_id), readbackFields).pipe(
@@ -3027,12 +3071,14 @@ export const layer: Layer.Layer<
                   runId: run.id,
                   projectId: projection.thread.projectId,
                   status: run.status,
+                  resumable: canResume(intent, projection),
                   result: result.type === "ready" ? result.text.slice(0, 8_000) : null,
                 };
               }),
               Effect.orElseSucceed(() => ({
                 ...intent,
                 status: "unavailable" as const,
+                resumable: false,
                 result: null,
               })),
             );
@@ -3212,6 +3258,58 @@ export const layer: Layer.Layer<
               };
             }),
             read,
+            resume: (intent, requestId, sources) =>
+              leaseLocks.withLock(
+                leaseKey(row.lease_id, row.generation),
+                Effect.gen(function* () {
+                  if (!(yield* current) || !(yield* engine.validateSources(sources)))
+                    return undefined;
+                  const projection = yield* threads.getThreadRecords(
+                    ThreadId.make(row.thread_id),
+                    readbackFields,
+                  );
+                  if (!canResume(intent, projection) || !sources.length) return undefined;
+                  // Use the same exact-run continuation as the composer. Never start a
+                  // replacement thread or route generic "continue" to an unrelated run.
+                  const admitted = yield* threads.dispatch(
+                    {
+                      type: "message.dispatch",
+                      threadId: projection.thread.id,
+                      commandId: CommandId.make(`command:intake-resume:${requestId}`),
+                      messageId: MessageId.make(`message:intake-resume:${requestId}`),
+                      text: "",
+                      attachments: [],
+                      createdBy: "user",
+                      creationSource: "voice",
+                      dispatchMode: { type: "start_immediately" },
+                      manualContinuationOfRunId: RunId.make(intent.runId),
+                      voiceIntakeSource: {
+                        leaseId: row.lease_id,
+                        generation: row.generation,
+                        intentId: intent.id,
+                        provisional: false,
+                        sources,
+                        stopId: sources[0]!.stopId,
+                      },
+                      voiceIntakeSourceThreadId: projection.thread.id,
+                    },
+                    commitOptions(sources),
+                  );
+                  const created = admitted.storedEvents.find(
+                    ({ event }) =>
+                      event.type === "run.created" &&
+                      event.threadId === projection.thread.id &&
+                      event.payload.manualContinuationOfRunId === intent.runId,
+                  )?.event;
+                  if (created?.type !== "run.created") return undefined;
+                  return yield* read({
+                    ...intent,
+                    runId: created.payload.id,
+                    resumable: false,
+                    result: null,
+                  });
+                }),
+              ),
             steer: (intent, _message, requestId, readOnly, previewContext) =>
               leaseLocks.withLock(
                 leaseKey(row.lease_id, row.generation),

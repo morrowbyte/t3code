@@ -67,12 +67,46 @@ describe("T3 device instructions", () => {
     );
   });
 
-  it("keep the failure rule from taking over or closing a session another thread holds", () => {
-    // agent-device's DEVICE_IN_USE advice is to rerun with the owner's --session or close it first.
+  it("recovers device actions without taking over another thread's session", () => {
+    // DEVICE_IN_USE may suggest the owner's session or closing it. Recovery is scoped to ours.
+    assert.include(T3_CODE_DEVICE_TOOL_INSTRUCTIONS, "reopen your own session if needed");
+    assert.include(T3_CODE_DEVICE_TOOL_INSTRUCTIONS, "refresh stale state");
     assert.include(
       T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
-      "follow its advice once, but never reuse or close another session; if it still fails,",
+      "Never reuse or close another thread's session",
     );
+    assert.include(T3_CODE_DEVICE_TOOL_INSTRUCTIONS, "continue any independent work");
+    assert.notInclude(T3_CODE_DEVICE_TOOL_INSTRUCTIONS, "tell the user and stop");
+    assert.include(
+      T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+      "drive a device over ssh only when the user explicitly asks",
+    );
+  });
+
+  it("keeps follow-through in both default orchestration and ACP without overriding plan mode", () => {
+    const prompt = "Fix and verify the feature.";
+    const state = { hasT3Mcp: true, hasDeviceTools: false } as const;
+    const entries = [
+      t3OrchestrationSystemPrompt(true, false),
+      t3OrchestrationPrompt({
+        prompt,
+        ...state,
+        orchestrationDelivered: false,
+        deviceInstructionsDelivered: false,
+      }),
+      t3AcpPromptWithInstructions({ prompt, state: { ...state, interactionMode: "default" } }),
+    ];
+    for (const entry of entries) {
+      assert.include(entry, "Inspect any partial effects, refresh relevant state");
+      assert.include(entry, "Honor explicit stops and enforced access or approval boundaries");
+      assert.include(entry, "partial result as the requested finished outcome");
+    }
+    const plan = t3AcpPromptWithInstructions({
+      prompt,
+      state: { ...state, interactionMode: "plan" },
+    });
+    assert.include(plan, "do not edit files or otherwise execute the implementation");
+    assert.include(plan, "For execution requests");
   });
 
   it("reach OpenCode and Cursor only when the session holds device access", () => {

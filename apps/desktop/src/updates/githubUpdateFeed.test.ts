@@ -6,9 +6,15 @@ import { describe, expect, it } from "vite-plus/test";
 type ProviderArgs = ConstructorParameters<typeof GitHubProvider>;
 
 // electron-updater's own dependency, which apps/desktop does not declare.
-const semver = NodeModule.createRequire(
+const updaterRequire = NodeModule.createRequire(
   NodeModule.createRequire(import.meta.url).resolve("electron-updater"),
-)("semver") as { parse: (version: string) => ProviderArgs[1]["currentVersion"] };
+);
+const semver = updaterRequire("semver") as {
+  parse: (version: string) => ProviderArgs[1]["currentVersion"];
+};
+const { HttpError } = updaterRequire("builder-util-runtime") as {
+  HttpError: new (status: number, message: string) => Error;
+};
 
 const REPO = "/pingdotgg/t3code";
 const nightly = (build: number) => `v0.1.10-nightly.20261112.${build}`;
@@ -103,5 +109,100 @@ describe("GitHubProvider nightly lookup", () => {
       releaseNotes: [{ version: nightly(4606).slice(1), note: `${nightly(4606)} feed notes` }],
       apiScans: 0,
     });
+  });
+
+  const windowsRelease = (build: number, names: string[], draft = false) => ({
+    tag_name: nightly(build),
+    draft,
+    name: `Release ${build}`,
+    assets: names.map((name) => ({ name })),
+  });
+  const withWindows = (build: number) => windowsRelease(build, ["nightly.yml", "Crew-x64.exe"]);
+  const staggeredFeed = async (
+    input: {
+      releases?: ReturnType<typeof windowsRelease>[];
+      priorManifestVersion?: string;
+      latestManifest?: boolean;
+      latestError?: number;
+      currentBuild?: number;
+    } = {},
+  ) => {
+    const newest = nightly(4606);
+    const requested: string[] = [];
+    const releaseFiles = input.releases ?? [
+      windowsRelease(4606, ["nightly-linux.yml", "Crew.AppImage"]),
+      windowsRelease(4605, ["nightly.yml"]),
+      windowsRelease(4604, ["nightly.yml", "Crew-x64.exe"], true),
+      withWindows(4603),
+    ];
+    const provider = new GitHubProvider(
+      { provider: "github", owner: "pingdotgg", repo: "t3code" },
+      {
+        allowPrerelease: true,
+        channel: "nightly",
+        currentVersion: semver.parse(nightly(input.currentBuild ?? 4580)),
+        fullChangelog: true,
+      } as ProviderArgs[1],
+      {
+        isUseMultipleRangeRequest: false,
+        platform: "win32",
+        executor: {
+          request: async ({ path = "" }: { path?: string | null }) => {
+            if (path === null) throw new Error("Missing test request path");
+            requested.push(path);
+            if (path === `${REPO}/releases.atom`) return atomFeed([newest]);
+            if (path.endsWith("/update-feed/nightly.json"))
+              return JSON.stringify({ tag_name: newest });
+            if (path.includes("/releases?")) return JSON.stringify(releaseFiles);
+            const match = /\/releases\/download\/(v[^/]+)\/(nightly|latest)\.yml$/.exec(path);
+            if (!match) throw new Error(`Unexpected request: ${path}`);
+            const [, tag, manifest] = match;
+            if (manifest === "latest" || (tag === newest && !input.latestManifest))
+              throw new HttpError(
+                tag === newest && manifest === "nightly" ? (input.latestError ?? 404) : 404,
+                "Test manifest unavailable",
+              );
+            const version = tag === newest ? tag : (input.priorManifestVersion ?? tag);
+            return `version: ${version!.slice(1)}\npath: Crew-x64.exe\nsha512: abc\n`;
+          },
+        },
+      } as ProviderArgs[2],
+    );
+    return {
+      requested,
+      outcome: await provider.getLatestVersion().catch((error: unknown) => error),
+    };
+  };
+
+  it("uses an older published Windows nightly when the latest tag is Linux-only", async () => {
+    const { outcome, requested } = await staggeredFeed();
+    expect(outcome).toMatchObject({ tag: nightly(4603), version: nightly(4603).slice(1) });
+    expect(requested.filter((path) => path.includes("/releases?"))).toHaveLength(1);
+    expect(requested.some((path) => path.includes(`/${nightly(4605)}/`))).toBe(false);
+  });
+
+  it("keeps the normal path when the newest tag already has Windows metadata", async () => {
+    const { outcome, requested } = await staggeredFeed({ latestManifest: true });
+    expect(outcome).toMatchObject({ tag: nightly(4606) });
+    expect(requested.some((path) => path.includes("/releases?"))).toBe(false);
+  });
+
+  it("can report the current Windows nightly without offering a downgrade", async () => {
+    const { outcome } = await staggeredFeed({ releases: [withWindows(4580)] });
+    expect(outcome).toMatchObject({ tag: nightly(4580) });
+  });
+
+  it("does not switch prerelease channel, install an older version, or trust a mismatched manifest", async () => {
+    const { outcome: unavailable } = await staggeredFeed({
+      releases: [
+        { ...withWindows(4603), tag_name: "v0.1.10-preview.20261112.4603" },
+        withWindows(4570),
+      ],
+    });
+    expect(unavailable).toMatchObject({ code: "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND" });
+    const { outcome: mismatched } = await staggeredFeed({ priorManifestVersion: nightly(4599) });
+    expect(mismatched).toMatchObject({ code: "ERR_UPDATER_INVALID_RELEASE_FEED" });
+    const { requested } = await staggeredFeed({ latestError: 403 });
+    expect(requested.some((path) => path.includes("/releases?"))).toBe(false);
   });
 });
