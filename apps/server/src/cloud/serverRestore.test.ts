@@ -348,11 +348,13 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("offline server rest
         const completes = scenario === "matching request" || scenario === "rollback marker";
         if (scenario === "ordinary startup" || scenario === "stop") {
           yield* Effect.promise(async () => {
-            const launcher = new Launcher(baseDir, await readServiceState(setup.statePath), {
-              ...(scenario === "ordinary startup"
+            const launcher = new Launcher(
+              baseDir,
+              await readServiceState(setup.statePath),
+              scenario === "ordinary startup"
                 ? { environment: { ...process.env, RESTORE_TEST_ORIGINAL_EXITS: "1" } }
-                : { initialRestore: setup.input }),
-            });
+                : { initialRestore: setup.input },
+            );
             if (scenario === "ordinary startup") {
               await expect(launcher.run()).rejects.toThrow(/Active child exited unexpectedly/);
               return;
