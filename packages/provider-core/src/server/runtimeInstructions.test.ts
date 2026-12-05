@@ -59,6 +59,17 @@ describe("buildRuntimeInstructions", () => {
     },
   );
 
+  it("keeps log audit metadata in diagnostics unless the human needs it", () => {
+    const instructions = buildRuntimeInstructions({ harness: "Codex" });
+    const output = instructions.match(
+      /<tool_output_selection>([\s\S]*?)<\/tool_output_selection>/,
+    )?.[1];
+    expect(output).toContain("in diagnostic tool output or technical handoffs");
+    expect(output).toContain("when the user asks for an audit");
+    expect(output).toContain("give the result and count, then stop");
+    expect(output).toContain("Never infer success from missing diagnostics");
+  });
+
   it("asks senders for structured handoffs without rewriting originals or adding model calls", () => {
     const instructions = buildRuntimeInstructions({ harness: "Codex" });
     expect(instructions.match(/<agent_messages>/g)).toHaveLength(1);
