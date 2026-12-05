@@ -170,6 +170,15 @@ export const BoatState = Schema.Struct({
   ),
   projects: Schema.Record(ProjectId, BoatProjectConfig),
   instances: Schema.Array(BoatInstance),
+  commandResult: Schema.optionalKey(
+    Schema.Struct({
+      status: Schema.Literals(["unknown", "running", "exited", "missing", "timed_out"]),
+      processId: Schema.NullOr(Schema.Number),
+      commandId: Schema.NullOr(Schema.String),
+      exitCode: Schema.NullOr(Schema.Number),
+      output: Schema.String,
+    }),
+  ),
   analytics: Schema.optional(BoatAnalytics),
 });
 export type BoatState = typeof BoatState.Type;

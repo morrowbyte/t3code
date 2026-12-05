@@ -323,8 +323,11 @@ export function selectHistory(input: {
     selected.add(index);
     remaining -= cost;
   };
-  tryAdd(messages.findLastIndex(isUserRequest));
-  tryAdd(messages.findIndex(isUserRequest));
+  // An ordinary "continue" can follow a decisive correction. Keep earlier human
+  // instructions ahead of routine updates without making them required.
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (isUserRequest(messages[index]!)) tryAdd(index);
+  }
   tryAdd(messages.findLastIndex((message) => message.role === "assistant"));
   for (let index = messages.length - 1; index >= 0; index--) tryAdd(index);
   if (messages.length > 0 && selected.size === 0) throw new ContextHandoffBudgetError();

@@ -19,6 +19,8 @@ import {
   ThreadId,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
   createRef,
@@ -245,6 +247,31 @@ function setup({
   leaveNavigationMode();
   return { [Symbol.dispose]: leaveNavigationMode };
 }
+
+it("keeps a completed progress update distinct from the final reply", async () => {
+  using _state = setup();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, toolCallVisibility: "zen" });
+  onTestFinished(() => __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS));
+  const runId = RunId.make("progress-v-answer");
+  const reply = (id: string, text: string, phase: "commentary" | "final_answer"): Entry =>
+    ({
+      ...message(text, { role: "assistant", runId }, id),
+      kind: "message",
+      projectedItem: v2Item("assistant_message", { id, runId, phase, text, streaming: false }),
+    }) as Entry;
+  const progress = reply("progress", "Ich prüfe das noch.", "commentary");
+  const answer = reply("answer", "Alle Tests sind grün.", "final_answer");
+  {
+    await using screen = await renderTimeline([progress]);
+    expect(screen.text()).toContain("Progress update");
+    expect(screen.text()).toContain("Ich prüfe das noch.");
+  }
+  {
+    await using screen = await renderTimeline([answer, progress]);
+    expect(screen.text()).toContain("Alle Tests sind grün.");
+    expect(screen.text()).not.toContain("Ich prüfe das noch.");
+  }
+});
 
 it("keeps revised Voice speech and a normal t3-ui result in one chronological timeline", async () => {
   using _state = setup();

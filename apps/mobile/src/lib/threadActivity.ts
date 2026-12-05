@@ -1167,6 +1167,32 @@ function feedEntryFoldRunId(entry: ThreadFeedEntry, runlessKey: RunId | null): R
     : null;
 }
 
+export function threadFeedAssistantPhase(message: ThreadFeedMessage) {
+  const item = message.projectedItem?.item;
+  return item?.type === "assistant_message" ? item.phase : undefined;
+}
+
+function rememberTerminalReply<K, V>(
+  replies: Map<K, { id: V; answer: boolean }>,
+  key: K,
+  id: V,
+  message: ThreadFeedMessage,
+) {
+  const phase = threadFeedAssistantPhase(message);
+  const answer = phase !== "commentary" && phase !== "partial_answer";
+  if (answer || !replies.get(key)?.answer) replies.set(key, { id, answer });
+}
+
+export function terminalThreadFeedAssistantMessageIds(feed: ReadonlyArray<ThreadFeedEntry>) {
+  const replies = new Map<RunId, { id: MessageId; answer: boolean }>();
+  for (const entry of feed) {
+    if (entry.type === "message" && entry.message.role === "assistant" && entry.message.runId) {
+      rememberTerminalReply(replies, entry.message.runId, entry.message.id, entry.message);
+    }
+  }
+  return new Set(Array.from(replies.values(), ({ id }) => id));
+}
+
 function finalAnswerIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlySet<MessageId> {
   const ids = new Set<MessageId>();
   for (const entry of feed) {
@@ -1188,7 +1214,7 @@ function deriveThreadFeedRunFolds(
   runlessWorkActive: boolean,
   feedFailedRunIds: ReadonlySet<RunId>,
 ): ReadonlyMap<string, ThreadFeedRunFold> {
-  const terminalAssistantMessageIdByRun = new Map<RunId, string>();
+  const terminalAssistantMessageIdByRun = new Map<RunId, { id: string; answer: boolean }>();
   const retainedAnswerIds = finalAnswerIds(feed);
   const interruptedRunIds = new Set<RunId>();
   const failedRunIds = new Set(feedFailedRunIds);
@@ -1250,7 +1276,7 @@ function deriveThreadFeedRunFolds(
     }
     group.entries.push(entry);
     if (entry.type === "message") {
-      terminalAssistantMessageIdByRun.set(runId, entry.id);
+      rememberTerminalReply(terminalAssistantMessageIdByRun, runId, entry.id, entry.message);
     }
     if (entry.type !== "activity-group") continue;
     for (const activity of entry.activities) {
@@ -1279,7 +1305,7 @@ function deriveThreadFeedRunFolds(
     ) {
       continue;
     }
-    const terminalAssistantId = terminalAssistantMessageIdByRun.get(runId);
+    const terminalAssistantId = terminalAssistantMessageIdByRun.get(runId)?.id;
     // Folded dividers lose their place in the turn, so only the latest stays visible.
     const visibleCompactionId = group.entries.findLast(
       (entry) => entry.type === "activity-group" && isContextCompactionActivityGroup(entry),
@@ -1584,7 +1610,7 @@ function zenAnswerMessageIds(
   answeringRunId: RunId | null,
 ): ReadonlySet<MessageId> {
   const replies: Array<{ readonly message: ThreadFeedMessage; readonly index: number }> = [];
-  const lastReplyByResponse = new Map<string, MessageId>();
+  const lastReplyByResponse = new Map<string, { id: MessageId; answer: boolean }>();
   const keptAnswers = new Set(finalAnswerIds(feed));
   let userMessages = 0;
   let awaitingReply = false;
@@ -1608,14 +1634,19 @@ function zenAnswerMessageIds(
       awaitingReply = isSteerMessage(entry.message);
     } else if (reply !== null) {
       replies.push({ message: reply, index });
-      lastReplyByResponse.set(reply.runId ?? `runless:${userMessages}`, reply.id);
+      rememberTerminalReply(
+        lastReplyByResponse,
+        reply.runId ?? `runless:${userMessages}`,
+        reply.id,
+        reply,
+      );
       if (awaitingReply) {
         candidate = reply.id;
         awaitingReply = false;
       }
     }
   }
-  const terminal = new Set(lastReplyByResponse.values());
+  const terminal = new Set(Array.from(lastReplyByResponse.values(), ({ id }) => id));
   return new Set(
     replies
       .filter(

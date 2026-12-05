@@ -54,6 +54,15 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     row.projectedItem?.item.id,
   );
   const text = liveText ?? row.message.text;
+  const item = row.projectedItem?.item;
+  const phaseLabel =
+    item?.type === "assistant_message"
+      ? item.phase === "commentary"
+        ? "Progress update"
+        : item.phase === "partial_answer"
+          ? "Partial response"
+          : null
+      : null;
   const messageText =
     text || (row.message.streaming || row.suppressEmptyResponse ? "" : "(empty response)");
 
@@ -63,7 +72,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
         className="relative min-w-0 rounded-md px-1 py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         data-keyboard-object="Message"
         tabIndex={-1}
-        aria-label={`Assistant message: ${messageText.slice(0, 120)}`}
+        aria-label={`${phaseLabel ?? "Assistant message"}: ${messageText.slice(0, 120)}`}
         data-keyboard-help={`C: copy this response${ctx.onCiteAssistantText && ctx.threadRef && !row.message.streaming ? " · S: select response text · Shift arrows: refine selection · Q: quote selected text" : ""} · J/K: scroll · H/L: actions`}
         onKeyDown={(event) =>
           handleObjectActionKey(event, {
@@ -84,6 +93,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
               Hauptagent
             </>
           )}
+          {phaseLabel ? <span>· {phaseLabel}</span> : null}
         </h3>
         <div data-thread-find-text="true">
           <AssistantCitationSource

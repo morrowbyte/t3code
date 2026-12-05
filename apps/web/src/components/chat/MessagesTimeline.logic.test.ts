@@ -2952,6 +2952,55 @@ describe("deriveMessagesTimelineRows", () => {
 });
 
 describe("v2 run and attempt history", () => {
+  it("does not turn a completed commentary item into a final answer", () => {
+    const runId = RunId.make("progress-only");
+    const at = "2026-01-01T00:00:00Z";
+    const say = (
+      id: string,
+      text: string,
+      phase?: "commentary" | "final_answer",
+    ): TimelineEntry => ({
+      id,
+      kind: "message",
+      createdAt: at,
+      message: {
+        id: MessageId.make(id),
+        role: "assistant",
+        text,
+        runId,
+        createdAt: at,
+        updatedAt: at,
+        streaming: false,
+      },
+      projectedItem: {
+        item: { type: "assistant_message", phase, status: "completed" },
+      } as never,
+    });
+    const running = say("progress", "Ich prüfe das noch.", "commentary");
+    const result = say("answer", "Alle Tests sind grün.", "final_answer");
+    const oldProvider = say("legacy", "Ergebnis vom älteren Provider.");
+    const rows = (
+      timelineEntries: ReadonlyArray<TimelineEntry>,
+      toolCallVisibility: "showAll" | "zen",
+    ) =>
+      deriveMessagesTimelineRows({
+        timelineEntries,
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        toolCallVisibility,
+      });
+    const progress = rows([running], "showAll").find((row) => row.id === running.id);
+    expect(progress).toMatchObject({ kind: "message", showAssistantCopyButton: false });
+
+    const finalRows = rows([result, running], "zen").filter((row) => row.kind === "message");
+    expect(finalRows.map((row) => row.id)).toEqual([result.id]);
+    expect(finalRows[0]).toMatchObject({ showAssistantCopyButton: true });
+    expect(rows([oldProvider], "zen").find((row) => row.id === oldProvider.id)).toMatchObject({
+      kind: "message",
+      showAssistantCopyButton: true,
+    });
+  });
   it("folds settled-turn commentary and work behind a Worked-for row", () => {
     const timelineEntries = [
       {

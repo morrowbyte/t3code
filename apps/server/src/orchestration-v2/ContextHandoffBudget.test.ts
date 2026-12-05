@@ -204,6 +204,22 @@ describe("handoff budget", () => {
     assert.isAtMost(historyCost(selected.messages, selected.context), 3_000);
   });
 
+  it("keeps a switch possible when an intervening user message does not fit", () => {
+    const initial = message("initial", "user", "Repair the build.");
+    const longNote = message("long", "user", "Detailed test output: " + "界🧪".repeat(4_000));
+    const correction = message("correction", "user", "Keep the release artifacts.");
+    const resume = message("resume", "user", "Continue.");
+    const selected = selectHistory({
+      messages: [initial, longNote, correction, resume],
+      coverage: "Original task and updates",
+      budget: 3_000,
+    });
+    assert.deepEqual(selected.messages, [initial, correction, resume]);
+    assert.deepEqual(selected.requiredItemIds, [initial.itemId, resume.itemId]);
+    assert.deepEqual(selected.omittedItemIds, [longNote.itemId]);
+    assert.isAtMost(historyCost(selected.messages, selected.context), 3_000);
+  });
+
   it.each(["agent", "system"] as const)(
     "keeps the human correction ahead of %s input",
     (createdBy) => {
@@ -622,7 +638,7 @@ describe("handoff delivery", () => {
   );
 
   it.effect(
-    "delivers a human correction and attributed status updates within the handoff budget",
+    "delivers a human correction even after the owner says to continue amid many worker updates",
     () =>
       Effect.gen(function* () {
         const sourceItem = {
@@ -642,7 +658,11 @@ describe("handoff delivery", () => {
           inputIntent: "turn_start" as const,
           attachments: [],
         };
-        const requests = ["Clean up the build.", "Correction: keep the release artifacts."];
+        const requests = [
+          "Clean up the build.",
+          "Correction: keep all of the release artifacts; clean reproducible intermediates.",
+          "Continue.",
+        ];
         const mapped = [
           ...requests,
           ...Array.from(

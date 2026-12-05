@@ -270,6 +270,8 @@ const Deletion = Schema.Struct({
 });
 const Process = Schema.Struct({ processId: Schema.Number });
 const ProcessStatus = Schema.Struct({
+  type: Schema.optional(Schema.String),
+  timedOut: Schema.optional(Schema.Boolean),
   processId: Schema.optional(Schema.Number),
   commandId: Schema.optional(Schema.String),
   known: Schema.optional(Schema.Boolean),
@@ -293,6 +295,17 @@ const StoredCommand = Schema.Struct({
   output: Schema.optionalKey(Schema.String),
 });
 type StoredCommand = typeof StoredCommand.Type;
+const processState = (output: typeof ProcessStatus.Type) => {
+  if (output.known === false) return "missing";
+  if (
+    output.type === "command.finished" ||
+    output.exitCode !== undefined ||
+    output.running === false
+  )
+    return "exited";
+  if (output.type === "command.started" || output.running === true) return "running";
+  return "unknown";
+};
 const processOutput = (output: typeof ProcessStatus.Type) =>
   `${output.stdout ?? ""}\n${output.stderr ?? ""}`
     .replace(/(#token=)[^\s]+/g, "$1[private]")
@@ -682,14 +695,7 @@ export const make = Effect.gen(function* () {
       target.requestId,
       {
         ...command,
-        status:
-          output.known === false
-            ? "missing"
-            : output.exitCode !== undefined || output.running === false
-              ? "exited"
-              : output.running === true
-                ? "running"
-                : "unknown",
+        status: processState(output),
         exitCode: output.exitCode ?? null,
         ...(output.stdout !== undefined || output.stderr !== undefined
           ? { output: processOutput(output) }
@@ -2325,24 +2331,44 @@ ${action.command}`;
         .pipe(Effect.flatMap(decode(ProcessStatus)));
       if (action.backgroundSeconds !== undefined && output.processId === undefined)
         return yield* new BoatError({ category: "provider" });
+      const status = processState(output);
+      const commandResult: NonNullable<BoatState["commandResult"]> = {
+        status: output.timedOut ? "timed_out" : status,
+        processId: output.processId ?? null,
+        commandId: output.commandId ?? null,
+        exitCode: output.exitCode ?? null,
+        output: processOutput(output),
+      };
       if (output.processId !== undefined) {
         yield* saveCommand(
           action.requestId,
           {
+            ...commandResult,
             processId: output.processId,
-            commandId: output.commandId ?? null,
+            status,
             threadId: threadId ?? source?.threadId ?? null,
             expiresAt: instance.expiresAt,
-            status: output.exitCode === undefined ? "unknown" : "exited",
-            exitCode: output.exitCode ?? null,
-            output: processOutput(output),
           },
           { generation: instance.commandGeneration },
         );
       }
-      yield* updateInstance(action, {
-        output: processOutput(output),
-      });
+      yield* updateInstance(action, { output: commandResult.output });
+      // Status refresh is ancillary once the provider has returned the command's result.
+      const state: BoatState = yield* read(action.projectId).pipe(
+        Effect.catchTags({
+          BoatError: (error) =>
+            error.category === "provider"
+              ? Effect.succeed({
+                  defaults: ledger.defaults,
+                  configured: true,
+                  account: null,
+                  projects: ledger.projects,
+                  instances: publicInstances(action.projectId),
+                })
+              : Effect.fail(error),
+        }),
+      );
+      return { ...state, commandResult };
     } else if (action.action === "snapshot") {
       const name = `crew-${action.requestId}`
         .toLowerCase()

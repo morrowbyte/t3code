@@ -215,6 +215,8 @@ import {
   threadFeedCompactionLabels,
   failedFeedRunIds,
   deriveThreadFeedPresentation,
+  terminalThreadFeedAssistantMessageIds,
+  threadFeedAssistantPhase,
   threadFeedRunIsUnsettled,
   isContextCompactionActivityGroup,
   isContextHandoffActivityGroup,
@@ -2022,8 +2024,17 @@ function renderFeedEntry(
       message.role === "assistant" &&
       props.unsettledTurnId !== null &&
       message.runId === props.unsettledTurnId;
+    const assistantPhase = threadFeedAssistantPhase(message);
+    const assistantPhaseLabel =
+      assistantPhase === "commentary"
+        ? "Progress update"
+        : assistantPhase === "partial_answer"
+          ? "Partial response"
+          : null;
     const showAssistantMeta =
       message.role === "assistant" &&
+      assistantPhase !== "commentary" &&
+      assistantPhase !== "partial_answer" &&
       props.terminalAssistantMessageIds.has(message.id) &&
       !assistantTurnStillInProgress &&
       !message.streaming;
@@ -2490,6 +2501,11 @@ function renderFeedEntry(
           }}
           details
         />
+        {assistantPhaseLabel ? (
+          <Text className="font-t3-medium text-xs text-foreground-secondary">
+            {assistantPhaseLabel}
+          </Text>
+        ) : null}
         {renderedText.trim().length > 0 ? (
           <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
             <AssistantMarkdownContent
@@ -3932,15 +3948,7 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
     { anchorOffset: anchorTopInset + CHAT_LIST_ANCHOR_OFFSET },
   );
   const failedRunIds = failedFeedRunIds(props.feed, props.latestRun);
-  const terminalAssistantMessageIds = (() => {
-    const terminalIdsByTurn = new Map<RunId, string>();
-    for (const entry of props.feed) {
-      if (entry.type === "message" && entry.message.role === "assistant" && entry.message.runId) {
-        terminalIdsByTurn.set(entry.message.runId, entry.message.id);
-      }
-    }
-    return new Set(terminalIdsByTurn.values());
-  })();
+  const terminalAssistantMessageIds = terminalThreadFeedAssistantMessageIds(props.feed);
   // An interrupted run unfolds; a run that is no longer latest folds back.
   const [previousLatestRun, setPreviousLatestRun] = useState(props.latestRun);
   if (previousLatestRun !== props.latestRun) {

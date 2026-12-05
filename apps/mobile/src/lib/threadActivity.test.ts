@@ -2114,6 +2114,9 @@ describe("buildThreadFeed", () => {
     expect(rows([user, steer, answer, final], "zen")).toEqual(["user", "steer", "answer", "final"]);
     const commentary = { ...step, phase: "commentary" as const };
     expect(rows([user, commentary, steer, final], "zen")).toEqual(["user", "steer", "final"]);
+    const explicitResult = { ...step, phase: "final_answer" as const };
+    const lateStatus = { ...final, phase: "commentary" as const };
+    expect(rows([user, explicitResult, passed, lateStatus], "zen")).toEqual(["user", "step"]);
     for (const phase of ["commentary", "partial_answer", "final_answer", undefined] as const) {
       const partial = { ...answer, ...(phase === undefined ? {} : { phase }) };
       const interrupted = buildThreadFeed(

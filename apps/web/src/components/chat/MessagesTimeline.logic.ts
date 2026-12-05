@@ -737,7 +737,7 @@ export function resolveAssistantMessageCopyState({
 }
 
 function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<TimelineEntry>) {
-  const lastAssistantMessageIdByResponseKey = new Map<string, string>();
+  const terminalAssistantByResponse = new Map<string, { id: string; answer: boolean }>();
   let nullTurnResponseIndex = 0;
 
   for (const timelineEntry of timelineEntries) {
@@ -756,10 +756,16 @@ function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<Timeli
     const responseKey = message.runId
       ? `turn:${message.runId}`
       : `unkeyed:${nullTurnResponseIndex}`;
-    lastAssistantMessageIdByResponseKey.set(responseKey, message.id);
+    const item = timelineEntry.projectedItem?.item;
+    const phase = item?.type === "assistant_message" ? item.phase : undefined;
+    // Explicit progress must not displace an answer, including from unphased providers.
+    const answer = phase !== "commentary" && phase !== "partial_answer";
+    if (answer || !terminalAssistantByResponse.get(responseKey)?.answer) {
+      terminalAssistantByResponse.set(responseKey, { id: message.id, answer });
+    }
   }
 
-  return new Set(lastAssistantMessageIdByResponseKey.values());
+  return new Set(Array.from(terminalAssistantByResponse.values(), ({ id }) => id));
 }
 
 interface TurnFold {
@@ -2334,8 +2340,13 @@ export function deriveMessagesTimelineRows(input: {
       timelineEntry.message.role === "assistant" &&
       runIdIsActiveResponse(timelineEntry.message.runId);
 
+    const assistantItem = timelineEntry.projectedItem?.item;
+    const assistantPhase =
+      assistantItem?.type === "assistant_message" ? assistantItem.phase : undefined;
     const showAssistantMeta =
       timelineEntry.message.role === "assistant" &&
+      assistantPhase !== "commentary" &&
+      assistantPhase !== "partial_answer" &&
       terminalAssistantMessageIds.has(timelineEntry.message.id) &&
       !assistantResponseStillInProgress;
 

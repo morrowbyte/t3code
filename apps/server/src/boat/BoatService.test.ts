@@ -8,6 +8,7 @@ import {
   type DeviceOpenInput,
   type DeviceSession,
   BoatInstance,
+  BoatState,
   BoatError,
   ProjectId,
   PreviewTabId,
@@ -94,7 +95,14 @@ function setup(
   const subagents = new Map<ThreadId, OrchestrationV2Subagent[]>();
   const gitCwds: string[] = [];
   let onGitRead = () => {};
-  let commandResult: { processId: number; commandId?: string; exitCode?: number | null } = {
+  let commandResult: {
+    type?: string;
+    processId?: number;
+    commandId?: string;
+    exitCode?: number | null;
+    timedOut?: boolean;
+    stderr?: string;
+  } = {
     processId: 123,
     exitCode: 0,
   };
@@ -2201,6 +2209,96 @@ it.effect("transfers a finished parent's lease to its active projected child", (
     test.setOwnerActive(false);
     yield* boat.reconcile();
     assert.include(test.calls, "POST /sandboxes/bx_23456789/stop");
+  }).pipe(Effect.scoped, Effect.provide(test.services));
+});
+
+it.effect("returns the specific Boat exec exit code even without a process ID", () => {
+  const test = setup();
+  return Effect.gen(function* () {
+    const boat = yield* make;
+    yield* boat.connect(Redacted.make("boat_fixture_private"));
+    yield* boat.configure(projectId, { ...DEFAULT_BOAT_PROJECT, enabled: true });
+    yield* boat.operate({ action: "start", projectId, requestId: "command" }, ownerThreadId);
+
+    test.setCommandResult({ type: "command.finished", commandId: "ok", exitCode: 0 });
+    const first = yield* boat.operate(
+      { action: "exec", projectId, requestId: "command", command: "true" },
+      ownerThreadId,
+    );
+    test.setCommandResult({
+      type: "command.finished",
+      commandId: "failed",
+      exitCode: 7,
+      stderr: "build failed",
+    });
+    const second = yield* boat.operate(
+      { action: "exec", projectId, requestId: "command", command: "exit 7" },
+      ownerThreadId,
+    );
+
+    test.setCommandResult({
+      type: "command.finished",
+      commandId: "timeout",
+      exitCode: null,
+      timedOut: true,
+    });
+    const third = yield* boat.operate(
+      { action: "exec", projectId, requestId: "command", command: "slow-build" },
+      ownerThreadId,
+    );
+    const encode = Schema.encodeEffect(Schema.fromJsonString(BoatState));
+    assert.deepEqual(JSON.parse(yield* encode(second)).commandResult, {
+      status: "exited",
+      processId: null,
+      commandId: "failed",
+      exitCode: 7,
+      output: "\nbuild failed",
+    });
+    assert.deepEqual(JSON.parse(yield* encode(first)).commandResult, {
+      status: "exited",
+      processId: null,
+      commandId: "ok",
+      exitCode: 0,
+      output: "\n",
+    });
+    assert.deepEqual(JSON.parse(yield* encode(third)).commandResult, {
+      status: "timed_out",
+      processId: null,
+      commandId: "timeout",
+      exitCode: null,
+      output: "\n",
+    });
+    assert.notProperty(JSON.parse(yield* encode(yield* boat.read(projectId))), "commandResult");
+  }).pipe(Effect.scoped, Effect.provide(test.services));
+});
+
+it.effect("returns the completed Boat exec result when the later status refresh fails", () => {
+  let submitted = false;
+  const test = setup((path, method) => {
+    if (path.endsWith("/commands") && method === "POST") submitted = true;
+    return submitted && path === "/limits"
+      ? Effect.fail(new BoatError({ category: "provider", status: 503 }))
+      : Effect.void;
+  });
+  return Effect.gen(function* () {
+    const boat = yield* make;
+    yield* boat.connect(Redacted.make("boat_fixture_private"));
+    yield* boat.configure(projectId, { ...DEFAULT_BOAT_PROJECT, enabled: true });
+    yield* boat.operate({ action: "start", projectId, requestId: "command" }, ownerThreadId);
+    test.setCommandResult({ type: "command.finished", commandId: "once", exitCode: 0 });
+
+    const response = yield* boat.operate(
+      { action: "exec", projectId, requestId: "command", command: "true" },
+      ownerThreadId,
+    );
+
+    assert.equal(response.commandResult?.commandId, "once");
+    assert.equal(response.commandResult?.exitCode, 0);
+    assert.isNull(response.account);
+    assert.lengthOf(
+      test.calls.filter((call) => call === "POST /sandboxes/bx_23456789/commands"),
+      1,
+    );
   }).pipe(Effect.scoped, Effect.provide(test.services));
 });
 
