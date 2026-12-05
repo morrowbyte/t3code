@@ -203,10 +203,17 @@ function ConfiguredSettingsNotificationsRouteScreen() {
     if (result.value.type === "granted") {
       setNotificationStatus("enabled");
       if (!agentAwarenessNotificationsReady()) {
-        Dialog.alert(
-          "Couldn't finish enabling notifications",
-          "Notification access was granted, but this device could not be registered with T3 Connect. Notifications will start once registration succeeds.",
-        );
+        if (getAgentAwarenessRegistrationStatus() === "registered") {
+          Dialog.alert(
+            "Notifications aren't ready yet",
+            "Notification permission is on. Reopen Crew to retry the push connection.",
+          );
+        } else {
+          Dialog.alert(
+            "Couldn't finish enabling notifications",
+            "Notification access was granted, but this device could not be registered with T3 Connect. Notifications will start once registration succeeds.",
+          );
+        }
       }
       return;
     }
