@@ -109,8 +109,14 @@ if (context.update?.status === "pending") {
   if (${JSON.stringify(behavior === "crash")} && ${JSON.stringify(version)} === "1.0.0") {
     fs.writeFileSync(${JSON.stringify(dbPath)}, "broken trial database"); process.exit(7);
   }
+  const db = new (require("node:sqlite").DatabaseSync)(${JSON.stringify(dbPath)}, { readOnly: true });
+  const conversation = db.prepare("SELECT payload_json FROM orchestration_events").get().payload_json;
+  db.close();
+  fs.writeFileSync(${JSON.stringify(NodePath.join(baseDir, "trial-conversation"))}, conversation);
   fs.writeFileSync(${JSON.stringify(NodePath.join(baseDir, "trial-identity"))}, JSON.stringify({ home: process.env.T3CODE_HOME, token: process.env.RESTORE_TEST_VALUE }));
   process.send({ type: "prepared", updateId: context.update.id, restore: { installationId: ${JSON.stringify(identity.installationId)}, version: ${JSON.stringify(version)} } });
+} else if (process.env.RESTORE_TEST_ORIGINAL_EXITS === "1" && ${JSON.stringify(version)} === "2.0.0") {
+  process.exit(0);
 } else if (process.env.RESTORE_TEST_FORWARD === "1" && ${JSON.stringify(version)} === "1.0.0") {
   process.send({ type: "request-update", targetVersion: "3.0.0", dbPath: ${JSON.stringify(dbPath)} });
 }
@@ -178,6 +184,10 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("offline server rest
         assert.equal(listed.candidates[0]?.sourceSha, "a".repeat(40));
         const result = yield* restoreServerVersion({ baseDir, ...setup.input });
         assert.deepEqual(result, { status: "restored", version: "1.0.0", reason: null });
+        assert.equal(
+          yield* fs.readFileString(NodePath.join(baseDir, "trial-conversation")),
+          "original chat",
+        );
         assert.equal(
           (yield* listServerRestore({ baseDir })).installationId,
           setup.identity.installationId,
@@ -262,16 +272,27 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("offline server rest
     }),
   );
 
-  it.effect(
-    "recovers a durably pending restore after interruption without replacing its backup",
-    () =>
+  it.effect.each([
+    "matching request",
+    "rollback marker",
+    "ordinary startup",
+    "changed artifact",
+    "missing main backup",
+    "changed database path",
+    "stop",
+  ] as const)(
+    "repairs an interrupted restore, then follows through only when authorized: %s",
+    (scenario) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-restore-recovery-" });
         const setup = yield* Effect.promise(() => fixture(baseDir));
         const backup = NodePath.join(baseDir, "runtime", "db-backup", "interrupted-restore");
         yield* fs.makeDirectory(backup, { recursive: true });
-        yield* fs.copyFile(setup.dbPath, NodePath.join(backup, "database"));
+        if (scenario !== "missing main backup")
+          yield* fs.copyFile(setup.dbPath, NodePath.join(backup, "database"));
+        if (scenario === "rollback marker")
+          yield* fs.writeFileString(NodePath.join(backup, ".restore-pending"), "");
         yield* Effect.sync(() => {
           const db = new NodeSqlite.DatabaseSync(setup.dbPath);
           try {
@@ -288,7 +309,10 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("offline server rest
               id: "interrupted-restore",
               fromVersion: "2.0.0",
               targetVersion: "1.0.0",
-              dbPath: setup.dbPath,
+              dbPath:
+                scenario === "changed database path"
+                  ? NodePath.join(baseDir, "previous-profile", "statev2.sqlite")
+                  : setup.dbPath,
               status: "pending",
               restore: {
                 installationId: setup.identity.installationId,
@@ -299,12 +323,89 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("offline server rest
             },
           }),
         );
-        const result = yield* restoreServerVersion({ baseDir, ...setup.input });
-        assert.equal(result.status, "failed");
-        assert.equal(result.version, "2.0.0");
+        if (scenario === "missing main backup" || scenario === "changed database path") {
+          const error = yield* Effect.flip(restoreServerVersion({ baseDir, ...setup.input }));
+          assert.match(
+            String(error.cause),
+            scenario === "missing main backup"
+              ? /backup is missing its main file/
+              : /profile identity changed/,
+          );
+          assert.isTrue(yield* fs.exists(backup));
+          assert.isFalse(yield* fs.exists(NodePath.join(baseDir, "trial-conversation")));
+          const state = yield* Effect.promise(() => readServiceState(setup.statePath));
+          assert.equal(state.activeVersion, "2.0.0");
+          assert.equal(state.update?.status, "pending");
+          yield* Effect.sync(() => {
+            using db = new NodeSqlite.DatabaseSync(setup.dbPath, { readOnly: true });
+            assert.equal(
+              db.prepare("SELECT payload_json FROM orchestration_events").get()?.payload_json,
+              "interrupted trial data",
+            );
+          });
+          return;
+        }
+        const completes = scenario === "matching request" || scenario === "rollback marker";
+        if (scenario === "ordinary startup" || scenario === "stop") {
+          yield* Effect.promise(async () => {
+            const launcher = new Launcher(baseDir, await readServiceState(setup.statePath), {
+              ...(scenario === "ordinary startup"
+                ? { environment: { ...process.env, RESTORE_TEST_ORIGINAL_EXITS: "1" } }
+                : { initialRestore: setup.input }),
+            });
+            if (scenario === "ordinary startup") {
+              await expect(launcher.run()).rejects.toThrow(/Active child exited unexpectedly/);
+              return;
+            }
+            const remove = vi.mocked(NodeFSP.rm);
+            const original = remove.getMockImplementation()!;
+            let stop: Promise<void> | undefined;
+            try {
+              remove.mockImplementation(async (...args) => {
+                if (args[0] === backup) stop ??= launcher.stop("SIGTERM");
+                return original(...args);
+              });
+              await launcher.run();
+              expect(stop).toBeDefined();
+              await stop;
+            } finally {
+              remove.mockImplementation(original);
+            }
+          });
+        } else if (scenario === "changed artifact") {
+          yield* Effect.promise(() =>
+            NodeFSP.appendFile(
+              NodePath.join(
+                baseDir,
+                "runtime",
+                "versions",
+                "1.0.0",
+                process.platform === "win32" ? "t3.exe" : "t3",
+              ),
+              "modified",
+            ),
+          );
+          const error = yield* Effect.flip(restoreServerVersion({ baseDir, ...setup.input }));
+          assert.match(String(error.cause), /verified supported restore manifest/);
+        } else {
+          const result = yield* restoreServerVersion({ baseDir, ...setup.input });
+          assert.deepEqual(result, { status: "restored", version: "1.0.0", reason: null });
+        }
+        const selected = yield* Effect.promise(() => readServiceState(setup.statePath));
+        assert.equal(selected.activeVersion, completes ? "1.0.0" : "2.0.0");
+        assert.equal(selected.update?.status, completes ? "committed" : "failed");
+        if (completes) {
+          assert.notEqual(selected.update?.id, "interrupted-restore");
+          assert.equal(
+            yield* fs.readFileString(NodePath.join(baseDir, "trial-conversation")),
+            "original chat",
+          );
+        } else {
+          assert.equal(selected.update?.id, "interrupted-restore");
+          assert.isFalse(yield* fs.exists(NodePath.join(baseDir, "trial-conversation")));
+        }
         assert.isFalse(yield* fs.exists(backup));
         assert.isTrue((yield* listServerRestore({ baseDir })).updateHold);
-        assert.isFalse(yield* fs.exists(NodePath.join(baseDir, "trial-identity")));
         yield* Effect.sync(() => {
           const db = new NodeSqlite.DatabaseSync(setup.dbPath, { readOnly: true });
           try {

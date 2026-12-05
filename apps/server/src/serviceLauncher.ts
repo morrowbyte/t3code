@@ -635,9 +635,11 @@ async function restoreTarget(path: string): Promise<string> {
 async function restoreDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
-): Promise<void> {
+): Promise<boolean> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return;
+  if (!(await pathExists(backupDir))) return false;
+  const missingMainBackup = "The database backup is missing its main file.";
+  if (!(await pathExists(databaseBackupFile(backupDir, "")))) throw new Error(missingMainBackup);
 
   await markDatabaseRestorePending(backupDir);
   const directories = new Set([NodePath.dirname(pending.dbPath)]);
@@ -655,11 +657,14 @@ async function restoreDatabaseBackup(
       await copyDatabaseFile(source, target);
       await syncFile(target);
       directories.add(NodePath.dirname(target));
+    } else if (suffix === "") {
+      throw new Error(missingMainBackup);
     } else {
       await NodeFSP.rm(livePath, { force: true });
     }
   }
   for (const directory of directories) await syncDirectory(directory);
+  return true;
 }
 
 async function discardDatabaseBackup(baseDir: string, updateId: string): Promise<void> {
@@ -1079,8 +1084,7 @@ export class Launcher {
                 )
                   throw new Error("A different managed transaction needs recovery first.");
               } else {
-                await this.#prepareRestore(this.#initialRestore);
-                freshRestoreId = this.#state.update?.id;
+                freshRestoreId = (await this.#prepareRestore(this.#initialRestore)).id;
               }
             }
             closeControl =
@@ -1148,7 +1152,10 @@ export class Launcher {
     }
   }
 
-  async #prepareRestore(input: AppRestoreInput): Promise<void> {
+  async #prepareRestore(
+    input: AppRestoreInput,
+    recoveredRestore?: NonNullable<PendingServiceUpdate["restore"]>,
+  ): Promise<PendingServiceUpdate> {
     const { identity, state } = await preflightServerRestore(
       this.#baseDir,
       input,
@@ -1160,6 +1167,19 @@ export class Launcher {
       this.#backupSpaceProbe,
     );
     if (blocker !== undefined) throw new Error(blocker);
+    const originalHash = (
+      await verifyServerRestoreRuntime(
+        runtimePaths(this.#baseDir, state.activeVersion).versionDir,
+        state.activeVersion,
+      )
+    ).sha256;
+    if (
+      recoveredRestore !== undefined &&
+      (identity.installationId !== recoveredRestore.installationId ||
+        originalHash !== recoveredRestore.originalHash)
+    )
+      throw new Error("The recovered installation or original runtime changed.");
+    const previousHold = await serverUpdateHold(this.#baseDir);
     if (this.#stopRequested) throw new Error("Restore was cancelled before handoff.");
     const pending: PendingServiceUpdate = {
       id: NodeCrypto.randomUUID(),
@@ -1170,13 +1190,8 @@ export class Launcher {
       restore: {
         installationId: identity.installationId,
         expectedHash: input.expectedHash,
-        originalHash: (
-          await verifyServerRestoreRuntime(
-            runtimePaths(this.#baseDir, state.activeVersion).versionDir,
-            state.activeVersion,
-          )
-        ).sha256,
-        previousHold: await serverUpdateHold(this.#baseDir),
+        originalHash,
+        previousHold,
       },
     };
     const next: ServiceState = { ...state, update: pending };
@@ -1187,7 +1202,7 @@ export class Launcher {
       await writeServerUpdateHold(this.#baseDir, pending.restore!.previousHold);
       throw cause;
     }
-    this.#state = next;
+    return pending;
   }
 
   async #verifyRestore(pending: PendingServiceUpdate): Promise<void> {
@@ -1446,12 +1461,21 @@ export class Launcher {
       }
       return;
     }
-    if (await databaseRestorePending(this.#baseDir, update)) {
-      await this.#returnToPrevious(update, "failed", "rollback-interrupted");
-      return;
-    }
-    if (update.restore !== undefined && update.id !== freshRestoreId) {
-      await this.#returnToPrevious(update, "failed", "restore-interrupted");
+    const rollbackInterrupted = await databaseRestorePending(this.#baseDir, update);
+    if (rollbackInterrupted || (update.restore !== undefined && update.id !== freshRestoreId)) {
+      // Only a new matching offline restore command reaches here with initialRestore set.
+      // An ordinary service restart rolls back but does not choose the retained version again.
+      const explicitRestore =
+        update.restore !== undefined && update.id !== freshRestoreId
+          ? this.#initialRestore
+          : undefined;
+      await this.#returnToPrevious(
+        update,
+        "failed",
+        rollbackInterrupted ? "rollback-interrupted" : "restore-interrupted",
+        undefined,
+        explicitRestore,
+      );
       return;
     }
     if (!(await runtimeExists(this.#baseDir, update.targetVersion))) {
@@ -1968,22 +1992,31 @@ export class Launcher {
     status: "rolled-back" | "failed",
     reason: string,
     child?: ManagedChild,
+    explicitRestore?: AppRestoreInput,
   ): Promise<void> {
     if (child !== undefined) {
       this.#child = null;
       await this.#terminate(child.process);
     }
-    if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+    if (
+      await this.#deferForDiskSpace(() =>
+        this.#returnToPrevious(pending, status, reason, undefined, explicitRestore),
+      )
+    )
       return;
     if (pending.restore !== undefined) {
       const identity = await serverRestoreIdentity(this.#baseDir);
-      if (identity.installationId !== pending.restore.installationId)
+      if (
+        identity.installationId !== pending.restore.installationId ||
+        identity.dbPath !== pending.dbPath
+      )
         throw new Error("The profile identity changed; automatic recovery was stopped.");
     }
     const releaseProfile =
       pending.restore === undefined ? undefined : await acquireStoppedServerProfile(this.#baseDir);
+    let restoredFromBackup: boolean;
     try {
-      await restoreDatabaseBackup(this.#baseDir, pending);
+      restoredFromBackup = await restoreDatabaseBackup(this.#baseDir, pending);
     } finally {
       releaseProfile?.();
     }
@@ -1996,6 +2029,18 @@ export class Launcher {
     if (pending.restore !== undefined) await writeServerUpdateHold(this.#baseDir, true);
     await this.#selectState(next);
     await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+    if (
+      explicitRestore !== undefined &&
+      pending.restore !== undefined &&
+      restoredFromBackup &&
+      !this.#stopRequested
+    ) {
+      // The previous trial's writes have been removed. Revalidate the same artifacts against
+      // the repaired database and form a separate trial, rather than retrying the dirty one.
+      const retry = await this.#prepareRestore(explicitRestore, pending.restore);
+      await this.#startTrial(retry);
+      return;
+    }
     if (pending.restore === undefined && !this.#stopRequested) this.#handoff?.(next.activeVersion);
     try {
       await this.#startChild(next.activeVersion, "active", outcome);
